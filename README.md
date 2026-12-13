@@ -21,6 +21,9 @@
   <img src="docs/images/mouse-dpi.png" width="880" alt="GearLite — mouse DPI page">
 </p>
 
+> [!NOTE]
+> **Personal project:** This repository is primarily built and maintained for my own daily peripherals (VGN Dragonfly F2 Master+, Salane Okayu, etc.). It is shared as-is in case you find it useful — device support outside what I own is best-effort, and updates happen on a personal schedule.
+
 ---
 
 ## Why GearLite
@@ -94,17 +97,23 @@ A pure Win32 tray icon (no OpenGL, ~2 MB private memory) that shows the mouse ba
 
 ## Getting started
 
-### Requirements
+### Download (prebuilt)
+
+Grab `GearLite.exe` from the [latest GitHub Release](https://github.com/Meanliss/gearlite/releases/latest) — it is a single standalone executable (3.7 MB, no installer needed). Double-click to run, or try it without hardware via `GearLite.exe --demo`.
+
+### Build from source
+
+**Requirements:**
 
 - Windows 10 or 11 (x64)
-- To build: [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain and the `x86_64-pc-windows-gnullvm` target, plus Python 3 on `PATH` (used by the bundled linker wrapper — no Visual Studio needed)
+- [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain and the `x86_64-pc-windows-gnullvm` target, plus Python 3 on `PATH` (used by the bundled linker wrapper — no Visual Studio needed)
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu
 rustup +stable-x86_64-pc-windows-gnu target add x86_64-pc-windows-gnullvm
 ```
 
-### Build
+**Build:**
 
 ```powershell
 git clone https://github.com/Meanliss/gearlite.git
@@ -167,7 +176,7 @@ gearlite/
 │   └── install_windows.ps1     # Installs to %LOCALAPPDATA%\Programs\GearLite + Start menu
 └── src/
     ├── main.rs                 # Entry point: GUI / --tray / --probe / --demo
-    ├── platform.rs             # Single-instance mutexes, memory trim, autostart, language
+    ├── platform.rs             # Single-instance mutexes, memory trim, autostart, multi-monitor DPI fix
     ├── win_hid.rs              # Pure-Rust Win32 HID (SetupAPI + hid.dll + overlapped I/O)
     ├── tray_daemon.rs          # Native Win32 tray icon
     ├── mouse/
@@ -235,7 +244,7 @@ All user-facing text is written next to its translation as `tr("English", "Tiế
 
 ## Tiếng Việt
 
-GearLite là phần mềm nhỏ gọn (một file 3,7 MB) để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect). Giao diện có tiếng Việt đầy đủ — đổi ở góc dưới thanh bên hoặc trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
+GearLite là **dự án cá nhân** nhỏ gọn (một file 3,7 MB) mình tự viết để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect) dùng hằng ngày — chia sẻ lại cho ai thấy hữu ích. Tải sẵn file `.exe` tại mục [Releases](https://github.com/Meanliss/gearlite/releases/latest). Giao diện có tiếng Việt đầy đủ — đổi ở góc dưới thanh bên hoặc trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
 
 ## Disclaimer
 

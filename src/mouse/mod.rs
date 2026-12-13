@@ -63,6 +63,7 @@ pub mod eeprom {
     pub const ANGLE_TUNE: u16 = 189;
     pub const ANGLE_TUNE_STATE: u16 = 191;
     pub const SENSOR_FPS_20K: u16 = 225;
+    #[allow(dead_code)]
     pub const WHEEL_DEBOUNCE: u16 = 227;
     pub const SHORTCUT_KEY: u16 = 256;
     pub const MACRO: u16 = 768;

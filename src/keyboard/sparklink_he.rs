@@ -8,6 +8,7 @@ use crate::win_hid::{HidApi, HidDevice};
 use super::HeProfileConfig;
 
 /// Known Sparklink / VGN Hall Effect keyboard Vendor IDs
+#[allow(dead_code)]
 pub const SPARKLINK_VIDS: &[u16] = &[
     0x391D, // VGN (14621): Neon68 Extreme, Flash68, Neon75 Air
     0x3151, // Rongyuan/Sparklink (12625): Neon75 HE

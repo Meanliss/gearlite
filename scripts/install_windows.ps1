@@ -7,6 +7,11 @@ $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Pa
 $srcExe = Join-Path $targetDir 'x86_64-pc-windows-gnullvm\release\GearLite.exe'
 $srcIco = Join-Path $projectDir 'assets\gearlite.ico'
 
+if (-not (Test-Path $srcExe)) {
+    Write-Error "Release binary not found at '$srcExe'. Build it first with: cargo +stable-x86_64-pc-windows-gnu build --release"
+    exit 1
+}
+
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\GearLite'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 

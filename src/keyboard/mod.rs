@@ -10,6 +10,7 @@ pub mod sparklink_he;
 
 use serde::{Deserialize, Serialize};
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardProtocolKind {
     None,
@@ -18,6 +19,7 @@ pub enum KeyboardProtocolKind {
     SparklinkHe,
 }
 
+#[allow(dead_code)]
 impl KeyboardProtocolKind {
     pub fn label(&self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl KeyboardProtocolKind {
 
 /// Standardized Hall Effect (Magnetic Switch) parameters shared across
 /// QMK-HE and Sparklink/VGN HE backends.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeKeyConfig {
     /// Actuation travel distance in mm (0.1 .. 4.0)

@@ -5,7 +5,22 @@ base = os.path.join(user_home, ".rustup", "toolchains", "stable-x86_64-pc-window
 lld = os.path.join(base, "x86_64-pc-windows-gnu", "bin", "gcc-ld", "ld.lld.exe")
 sc_lib = os.path.join(base, "x86_64-pc-windows-gnullvm", "lib", "self-contained")
 gnu_sc_lib = os.path.join(base, "x86_64-pc-windows-gnu", "lib", "self-contained")
-win_sdk_um = r"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64"
+
+def find_win_sdk_um():
+    kits_root = r"C:\Program Files (x86)\Windows Kits\10\Lib"
+    if os.path.isdir(kits_root):
+        versions = []
+        for name in os.listdir(kits_root):
+            candidate = os.path.join(kits_root, name, "um", "x64")
+            if os.path.isdir(candidate):
+                parts = tuple(int(p) for p in name.split(".") if p.isdigit())
+                versions.append((parts, candidate))
+        if versions:
+            versions.sort()
+            return versions[-1][1]
+    return r"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64"
+
+win_sdk_um = find_win_sdk_um()
 
 def expand_args(argv):
     out = []

@@ -696,6 +696,7 @@ impl QmkViaDriver {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_layout_options(&mut self, opts: u32) -> Result<(), String> {
         let b = opts.to_be_bytes();
         self.send_recv(&[ViaCmd::SetKeyboardValue as u8, 0x02, b[0], b[1], b[2], b[3]])?;
