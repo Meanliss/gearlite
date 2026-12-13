@@ -76,7 +76,8 @@ impl BatteryEstimator {
     /// Feed one reading taken at `now` (Unix seconds). Returns the percentage to show.
     pub fn observe(&mut self, key: &str, r: BatteryReading, now: u64) -> u8 {
         let fresh = self.key.as_deref() != Some(key)
-            || now.saturating_sub(self.last_reading) > MAX_REPLAY_SECS;
+            || now < self.last_reading
+            || now - self.last_reading > MAX_REPLAY_SECS;
         if fresh {
             self.start(key, r, now);
         } else {
@@ -103,7 +104,9 @@ impl BatteryEstimator {
         self.charging = r.charging;
         self.estimate = estimate(r);
         let (last_level, elapsed) = match saved {
-            Some((level, time)) => (level as f32, now as i64 - time as i64),
+            // Treat timestamps far in the future (e.g. clock step or corrupt file) as stale.
+            Some((level, time)) if time > now.saturating_add(60) => (level as f32, 2000),
+            Some((level, time)) => (level as f32, now.saturating_sub(time).min(i64::MAX as u64) as i64),
             None => (0.0, 2000),
         };
         self.shown = resume(last_level, self.estimate, elapsed);
@@ -285,7 +288,25 @@ fn save(key: &str, level: i32, time: u64) {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, format!("{level} {time}"));
+        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, format!("{level} {time}")).is_ok() {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+                let src = crate::platform::to_wide(&tmp.to_string_lossy());
+                let dst = crate::platform::to_wide(&p.to_string_lossy());
+                let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0 };
+                if !ok {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
     }
 }
 
@@ -361,5 +382,15 @@ mod tests {
         b.saved = Some((30, 0));
         b.apply(reading(14, false, 3600), 0);
         assert_eq!(b.shown_level(), 15);
+    }
+
+    #[test]
+    fn clock_backward_reinitializes_cleanly() {
+        let mut b = BatteryEstimator::default();
+        assert_eq!(b.observe("m1", reading(80, false, 4000), 1000), 75);
+        // Clock jumps backwards by 2 minutes; smoothing must reinitialize instead of freezing.
+        assert_eq!(b.observe("m1", reading(50, false, 3800), 880), 40);
+        assert_eq!(b.observe("m1", reading(40, false, 3720), 900), 40); // estimate drops to 30%
+        assert_eq!(b.observe("m1", reading(40, false, 3720), 920), 38); // ticks at 910s & 920s walk down
     }
 }

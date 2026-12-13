@@ -61,7 +61,7 @@ impl SparklinkHeDriver {
             let is_he_kb = (vid == 0x391D && (0x2000..=0x2AFF).contains(&pid))
                 || vid == 0x3151
                 || vid == 0x1CA6;
-            is_he_kb && d.usage_page() >= 0xFF00
+            is_he_kb && d.usage_page() >= 0xFF00 && d.usage_page() != 0xFF60 && d.output_report_len >= 65
         });
 
         let Some(info) = candidate else {
@@ -109,7 +109,12 @@ impl SparklinkHeDriver {
             .map_err(|e| format!("Sparklink write failed: {e}"))?;
 
         let mut resp = [0u8; 64];
-        let _ = dev.read_timeout(&mut resp, 200);
+        let n = dev
+            .read_timeout(&mut resp, 200)
+            .map_err(|e| format!("Sparklink read failed: {e}"))?;
+        if n == 0 {
+            return Err("Timeout waiting for Sparklink HE keyboard reply".into());
+        }
         Ok(resp)
     }
 

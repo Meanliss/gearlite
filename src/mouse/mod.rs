@@ -339,6 +339,9 @@ impl VgnMouseDriver {
     }
 
     pub fn calc_crc(bytes: &[u8]) -> u8 {
+        if bytes.is_empty() {
+            return 85;
+        }
         let sum = bytes[..bytes.len() - 1]
             .iter()
             .fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -349,9 +352,9 @@ impl VgnMouseDriver {
         Self::calc_crc(pkt16).wrapping_sub(REPORT_ID)
     }
 
-    pub fn connect(&mut self, api: &HidApi) -> Result<bool, String> {
+    fn open_candidate(&mut self, api: &HidApi) -> Result<bool, String> {
         self.device = None;
-        self.state.connected = false;
+        self.state = MouseState::default();
 
         let candidate = api.device_list().find(|d| {
             let vid = d.vendor_id();
@@ -364,7 +367,6 @@ impl VgnMouseDriver {
         });
 
         let Some(info) = candidate else {
-            self.state = MouseState::default();
             return Ok(false);
         };
 
@@ -388,9 +390,72 @@ impl VgnMouseDriver {
         self.state.vid = vid;
         self.state.pid = pid;
         self.state.product_name = product;
-
-        self.refresh_all()?;
         Ok(true)
+    }
+
+    pub fn disconnect(&mut self) {
+        self.device = None;
+        self.state = MouseState::default();
+        self.battery_model.reset();
+        self.status_flags.set(0);
+    }
+
+    pub fn connect(&mut self, api: &HidApi) -> Result<bool, String> {
+        if !self.open_candidate(api)? {
+            return Ok(false);
+        }
+        if let Err(e) = self.refresh_all() {
+            self.disconnect();
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Lightweight connection for the background tray daemon: reads only online status,
+    /// battery, report rate, DPI stage count/index, and the active DPI value (~4–5 HID packets
+    /// instead of a full ~35-packet EEPROM + macro dump).
+    pub fn connect_for_tray(&mut self, api: &HidApi) -> Result<bool, String> {
+        if !self.open_candidate(api)? {
+            return Ok(false);
+        }
+        if let Err(e) = self.refresh_tray_summary() {
+            self.disconnect();
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    fn refresh_tray_summary(&mut self) -> Result<(), String> {
+        self.refresh_battery()?;
+        if !self.state.online {
+            return Ok(());
+        }
+        // Read report rate (0..2), max DPI stages (2..4), current DPI stage (4..6) in 1 packet.
+        self.read_flash_range(eeprom::REPORT_RATE, eeprom::CURRENT_DPI + 2)?;
+        self.state.max_dpi_stages = self.flash[eeprom::MAX_DPI_STAGE as usize].clamp(1, 8);
+        self.state.current_dpi_stage = self.flash[eeprom::CURRENT_DPI as usize].min(7);
+        // Read configured DPI stages (up to 4 packets max) so tooltip & DPI switches stay exact.
+        let dpi_end = eeprom::DPI_VALUE + (self.state.max_dpi_stages as u16) * 4;
+        self.read_flash_range(eeprom::DPI_VALUE, dpi_end)?;
+        self.parse_flash_into_state();
+        Ok(())
+    }
+
+    /// Cheap wake check (`DeviceOnLine` only) before doing a full `refresh_all()`.
+    pub fn probe_online(&mut self) -> Result<bool, String> {
+        if self.device.is_none() {
+            return Ok(false);
+        }
+        let online_resp = self.send_cmd(Command::DeviceOnLine, &[])?;
+        if online_resp[1] != 0 {
+            return Err(format!("DeviceOnLine rejected by mouse (status {})", online_resp[1]));
+        }
+        self.state.online = online_resp[5] == 1;
+        self.state.radio_addr = [online_resp[8], online_resp[7], online_resp[6]];
+        if !self.state.online {
+            self.battery_model.reset();
+        }
+        Ok(self.state.online)
     }
 
     fn send_packet(&self, pkt: &[u8; 16]) -> Result<[u8; 16], String> {
@@ -403,7 +468,11 @@ impl VgnMouseDriver {
         out[0] = REPORT_ID;
         out[1..17].copy_from_slice(pkt);
 
-        let check_len = if pkt[0] == Command::ReadFlashData as u8 { 5 } else { 3 };
+        let check_len = if pkt[0] == Command::ReadFlashData as u8 || pkt[0] == Command::WriteFlashData as u8 {
+            5
+        } else {
+            3
+        };
 
         for _attempt in 0..5 {
             dev.write(&out)
@@ -482,6 +551,11 @@ impl VgnMouseDriver {
                 }
             }
             self.parse_flash_into_state();
+            for i in 0..6 {
+                if matches!(self.state.buttons[i], MouseButtonFn::Macro(_)) {
+                    let _ = self.read_macro_slot(i);
+                }
+            }
         } else if flags & (status::DPI | status::REPORT_RATE) != 0 {
             if flags & status::REPORT_RATE != 0 {
                 self.read_flash_range(eeprom::REPORT_RATE, eeprom::REPORT_RATE + 2)?;
@@ -503,6 +577,9 @@ impl VgnMouseDriver {
             return Ok(());
         }
         let online_resp = self.send_cmd(Command::DeviceOnLine, &[])?;
+        if online_resp[1] != 0 {
+            return Err(format!("DeviceOnLine rejected by mouse (status {})", online_resp[1]));
+        }
         self.state.online = online_resp[5] == 1;
         self.state.radio_addr = [online_resp[8], online_resp[7], online_resp[6]];
         if !self.state.online {
@@ -583,9 +660,7 @@ impl VgnMouseDriver {
                 }
             }
 
-            if cid == 118 && mid > 16 && ![25, 26, 27].contains(&mid) {
-                self.state.fps_20k_supported = true;
-            }
+            self.state.fps_20k_supported = cid == 118 && mid > 16 && ![25, 26, 27].contains(&mid);
 
             // High-DPI PAW3950 MIDs from JmServe
             const PAW3950_MIDS: &[u8] = &[
@@ -665,6 +740,9 @@ impl VgnMouseDriver {
             pkt[15] = Self::calc_packet_crc(&pkt);
 
             let resp = self.send_packet(&pkt)?;
+            if resp[1] != 0 {
+                return Err(format!("Mouse rejected EEPROM read at 0x{addr:04X} (status {})", resp[1]));
+            }
             let rlen = (resp[4] as usize).min(10);
             for j in 0..rlen {
                 let idx = addr as usize + j;
@@ -687,7 +765,10 @@ impl VgnMouseDriver {
         pkt[6] = 85u8.wrapping_sub(val);
         pkt[15] = Self::calc_packet_crc(&pkt);
 
-        self.send_packet(&pkt)?;
+        let resp = self.send_packet(&pkt)?;
+        if resp[1] != 0 {
+            return Err(format!("Mouse rejected EEPROM write at 0x{addr:04X} (status {})", resp[1]));
+        }
         let a = addr as usize;
         if a + 1 < self.flash.len() {
             self.flash[a] = val;
@@ -708,7 +789,10 @@ impl VgnMouseDriver {
             pkt[5..5 + chunk.len()].copy_from_slice(chunk);
             pkt[15] = Self::calc_packet_crc(&pkt);
 
-            self.send_packet(&pkt)?;
+            let resp = self.send_packet(&pkt)?;
+            if resp[1] != 0 {
+                return Err(format!("Mouse rejected EEPROM write at 0x{cur_addr:04X} (status {})", resp[1]));
+            }
         }
         let start = addr as usize;
         if start + data.len() <= self.flash.len() {
@@ -830,7 +914,7 @@ impl VgnMouseDriver {
     }
 
     pub fn set_current_dpi_stage(&mut self, stage: u8) -> Result<(), String> {
-        self.write_eeprom_u8(eeprom::CURRENT_DPI, stage.min(self.state.max_dpi_stages - 1))
+        self.write_eeprom_u8(eeprom::CURRENT_DPI, stage.min(self.state.max_dpi_stages.saturating_sub(1)))
     }
 
     pub fn set_max_dpi_stages(&mut self, count: u8) -> Result<(), String> {
@@ -912,16 +996,27 @@ impl VgnMouseDriver {
     pub fn set_long_range_mode(&mut self, on: bool) -> Result<(), String> {
         let mut payload = [0u8; 10];
         payload[0] = on as u8;
-        self.send_cmd(Command::SetLongRangeMode, &payload)?;
+        let resp = self.send_cmd(Command::SetLongRangeMode, &payload)?;
+        if resp[1] != 0 {
+            return Err(format!("Mouse rejected long-range mode (status {})", resp[1]));
+        }
         self.state.long_range_mode = on;
         Ok(())
     }
 
     pub fn set_profile(&mut self, profile: u8) -> Result<(), String> {
-        self.send_cmd(Command::SetCurrentConfig, &[profile])?;
+        let resp = self.send_cmd(Command::SetCurrentConfig, &[profile])?;
+        if resp[1] != 0 {
+            return Err(format!("Mouse rejected profile switch (status {})", resp[1]));
+        }
         self.state.profile = profile;
         self.read_flash_range(0, 256)?;
         self.parse_flash_into_state();
+        for i in 0..6 {
+            if matches!(self.state.buttons[i], MouseButtonFn::Macro(_)) {
+                let _ = self.read_macro_slot(i);
+            }
+        }
         Ok(())
     }
 
@@ -963,10 +1058,28 @@ impl VgnMouseDriver {
     }
 
     pub fn read_macro_slot(&mut self, index: usize) -> Result<(), String> {
+        if index >= 6 {
+            return Err("Invalid macro slot".into());
+        }
         let base = eeprom::MACRO + (index as u16) * 384;
         self.read_flash_range(base, base + 32)?;
-        let name_len = self.flash[base as usize].min(30) as usize;
-        let ctx_len = self.flash[base as usize + 31].min(70) as usize;
+        let raw_name_len = self.flash[base as usize];
+        let raw_ctx_len = self.flash[base as usize + 31];
+        let repeat_count = match self.state.buttons[index] {
+            MouseButtonFn::Macro(c) => c.max(1),
+            _ => 1,
+        };
+        // Erased EEPROM is filled with 0xFF; treat as an empty slot rather than 70 garbage steps.
+        if raw_name_len == 0xFF || raw_ctx_len == 0xFF {
+            self.state.macros[index] = MouseMacro {
+                name: String::new(),
+                steps: Vec::new(),
+                repeat_count,
+            };
+            return Ok(());
+        }
+        let name_len = (raw_name_len as usize).min(30);
+        let ctx_len = (raw_ctx_len as usize).min(70);
         if ctx_len > 0 {
             let end = base + 32 + (ctx_len as u16) * 5 + 1;
             self.read_flash_range(base + 32, end)?;
@@ -989,10 +1102,6 @@ impl VgnMouseDriver {
                 delay_ms,
             });
         }
-        let repeat_count = match self.state.buttons[index] {
-            MouseButtonFn::Macro(c) => c.max(1),
-            _ => 1,
-        };
         self.state.macros[index] = MouseMacro {
             name,
             steps,
@@ -1036,7 +1145,10 @@ impl VgnMouseDriver {
     }
 
     pub fn factory_reset(&mut self) -> Result<(), String> {
-        self.send_cmd(Command::ClearSetting, &[])?;
+        let resp = self.send_cmd(Command::ClearSetting, &[])?;
+        if resp[1] != 0 {
+            return Err(format!("Mouse rejected factory reset (status {})", resp[1]));
+        }
         std::thread::sleep(std::time::Duration::from_millis(450));
         self.refresh_all()
     }

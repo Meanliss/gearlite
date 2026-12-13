@@ -1,5 +1,7 @@
 //! QMK / VIA keyboard page: keymap, text macros, lighting, key tester, device.
 
+use std::time::{Duration, Instant};
+
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 
 use crate::keyboard::keycodes::{KEY_DEFS, KeyCategory, KeyDef, short_label};
@@ -35,9 +37,11 @@ pub struct KeyboardUiState {
     undo: Vec<KeyEdit>,
     tester_on: bool,
     tester_seen: Vec<Vec<bool>>,
+    last_matrix_poll: Option<Instant>,
     /// Macro texts as last read from / saved to the keyboard (to detect unsaved edits).
     macros_saved: Option<Vec<String>>,
     lighting_dirty: bool,
+    last_lighting_send: Option<Instant>,
     confirm_reset: bool,
     show_device: bool,
 }
@@ -54,8 +58,10 @@ impl Default for KeyboardUiState {
             undo: Vec::new(),
             tester_on: false,
             tester_seen: Vec::new(),
+            last_matrix_poll: None,
             macros_saved: None,
             lighting_dirty: false,
+            last_lighting_send: None,
             confirm_reset: false,
             show_device: false,
         }
@@ -67,10 +73,14 @@ impl KeyboardUiState {
     pub fn on_reload(&mut self) {
         self.selected = None;
         self.undo.clear();
+        self.tester_on = false;
         self.tester_seen.clear();
+        self.last_matrix_poll = None;
         self.macros_saved = None;
         self.lighting_dirty = false;
+        self.last_lighting_send = None;
         self.confirm_reset = false;
+        self.show_device = false;
     }
 
     #[cfg(debug_assertions)]
@@ -173,11 +183,11 @@ fn special_description(code: u16) -> Option<&'static str> {
             "Escape; with Shift or Win held it types ` and ~.",
             "Phím Esc; khi giữ Shift hoặc Win thì gõ ra ` và ~.",
         ),
-        0x7C58 => tr(
-            "Caps Word: capitalises the next word, then turns itself off.",
+        0x7C73 => tr(
+            "Caps Word: capitalizes the next word, then turns itself off.",
             "Caps Word: viết hoa từ tiếp theo rồi tự tắt.",
         ),
-        0x700A => tr("Turns N-key rollover on or off.", "Bật/tắt chế độ nhận nhiều phím cùng lúc (NKRO)."),
+        0x7013 => tr("Turns N-key rollover on or off.", "Bật/tắt chế độ nhận nhiều phím cùng lúc (NKRO)."),
         _ => return None,
     })
 }
@@ -313,25 +323,51 @@ pub fn show(
         fb.report(r, || tr("Settings read from the keyboard.", "Đã đọc lại cài đặt từ bàn phím.").into());
     }
 
+    let macros_dirty = s
+        .macros_saved
+        .as_ref()
+        .is_some_and(|saved| saved.len() == d.state.macros.len() && saved != &d.state.macros);
+    let macros_tab_label = if macros_dirty { "Macro •" } else { "Macro" };
+    let lighting_tab_label = if s.lighting_dirty {
+        tr("Lighting •", "Đèn •")
+    } else {
+        tr("Lighting", "Đèn")
+    };
+    let prev_tab = s.tab;
     w::tab_bar(
         ui,
         &mut s.tab,
         &[
             (KbTab::Keymap, tr("Keymap", "Sơ đồ phím")),
-            (KbTab::Macros, "Macro"),
-            (KbTab::Lighting, tr("Lighting", "Đèn")),
+            (KbTab::Macros, macros_tab_label),
+            (KbTab::Lighting, lighting_tab_label),
             (KbTab::Tester, tr("Key tester", "Kiểm tra phím")),
         ],
     );
-
-    // Poll the switch matrix only while the tester is visible and running.
-    if s.tab == KbTab::Tester && s.tester_on {
-        if let Err(e) = d.poll_matrix_state() {
-            s.tester_on = false;
-            fb.device_error(e);
+    if prev_tab == KbTab::Tester && s.tab != KbTab::Tester && s.tester_on {
+        s.tester_on = false;
+        for row in &mut d.state.matrix_pressed {
+            row.fill(false);
         }
-        merge_seen(s, &d.state);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    // Poll the switch matrix at most every 33 ms while the tester is visible and running.
+    if s.tab == KbTab::Tester && s.tester_on {
+        let interval = Duration::from_millis(33);
+        let due = s.last_matrix_poll.is_none_or(|t| t.elapsed() >= interval);
+        if due {
+            s.last_matrix_poll = Some(Instant::now());
+            if let Err(e) = d.poll_matrix_state() {
+                s.tester_on = false;
+                fb.device_error(e);
+            }
+            merge_seen(s, &d.state);
+        }
+        let wait = s
+            .last_matrix_poll
+            .map(|t| interval.saturating_sub(t.elapsed()))
+            .unwrap_or(interval);
+        ui.ctx().request_repaint_after(wait);
     }
 
     egui::ScrollArea::vertical().id_salt(("kb", s.tab)).auto_shrink([false, false]).show(ui, |ui| match s.tab {
@@ -352,7 +388,7 @@ pub fn show(
                 "Your keymap changes, macros and lighting go back to the firmware defaults. This can't be undone.",
                 "Sơ đồ phím đã chỉnh, macro và đèn sẽ về mặc định của firmware. Không thể hoàn tác.",
             ),
-            tr("Reset keyboard", "Khôi phục"),
+            tr("Reset keyboard", "Khôi phục bàn phím"),
             true,
         ) {
             None => {}
@@ -385,7 +421,17 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
         s.layer = 0;
     }
 
-    ui.horizontal(|ui| {
+    // Keyboard shortcuts on Keymap when no modal or text input has focus.
+    if !s.show_device && !s.confirm_reset && !ui.ctx().wants_keyboard_input() {
+        if s.selected.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            s.selected = None;
+        }
+        if !s.undo.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            undo_last(d, s, fb);
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
         ui.label(w::muted(tr("Layer", "Lớp")));
         w::info_icon(
             ui,
@@ -408,7 +454,7 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             };
             if ui
                 .add_enabled(!s.undo.is_empty(), egui::Button::new(label))
-                .on_hover_text(tr("Put back the last key you changed.", "Trả lại phím vừa đổi gần nhất."))
+                .on_hover_text(tr("Put back the last key you changed (Ctrl+Z).", "Trả lại phím vừa đổi gần nhất (Ctrl+Z)."))
                 .clicked()
             {
                 undo_last(d, s, fb);
@@ -456,7 +502,12 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                     .hint_text(tr("Search keys…", "Tìm phím…"))
                     .desired_width(170.0),
             );
-            if !s.search.is_empty() && ui.small_button("×").clicked() {
+            if !s.search.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text(tr("Clear search", "Xoá tìm kiếm"))
+                    .clicked()
+            {
                 s.search.clear();
             }
             ui.add_space(8.0);
@@ -487,18 +538,28 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             .filter(|k| !(0x7700..=0x771F).contains(&k.code) || ((k.code - 0x7700) as usize) < d.state.macro_count)
             .collect();
 
+        let selected_kc = s.selected.map(|(r, c)| keycode_at(&d.state, s.layer, r, c));
         ui.add_enabled_ui(has_selection, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
                 for def in &keys {
+                    let is_current = selected_kc == Some(def.code);
                     let mut text = RichText::new(picker_label(def));
-                    if is_dangerous(def.code) {
+                    if is_current {
+                        text = text.color(Color32::WHITE);
+                    } else if is_dangerous(def.code) {
                         text = text.color(pal::DANGER);
                     }
-                    let btn = egui::Button::new(text).min_size(vec2(48.0, 30.0));
-                    let hover = format!("{}\n0x{:04X}", describe(def.code), def.code);
-                    if ui.add(btn).on_hover_text(hover).clicked() {
-                        assign = Some(def.code);
+                    let mut btn = egui::Button::new(text).min_size(vec2(48.0, 30.0));
+                    if is_current {
+                        btn = btn.fill(pal::ACCENT_DIM).stroke(Stroke::new(1.5_f32, pal::ACCENT));
+                    }
+                    let code = def.code;
+                    let r = ui.add(btn).on_hover_ui(move |ui| {
+                        ui.label(format!("{}\n0x{:04X}", describe(code), code));
+                    });
+                    if r.clicked() {
+                        assign = Some(code);
                     }
                 }
                 if keys.is_empty() {
@@ -516,8 +577,9 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("0x");
-                ui.add(egui::TextEdit::singleline(&mut s.raw_hex).hint_text("7C16").desired_width(70.0));
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Assign", "Gán"))).clicked() {
+                let r = ui.add(egui::TextEdit::singleline(&mut s.raw_hex).hint_text("7C16").desired_width(70.0));
+                let enter = has_selection && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(has_selection, egui::Button::new(tr("Assign", "Gán"))).clicked() || enter {
                     match u16::from_str_radix(s.raw_hex.trim().trim_start_matches("0x"), 16) {
                         Ok(kc) => assign = Some(kc),
                         Err(_) => fb.warn(tr(
@@ -539,11 +601,25 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             let layer = s.layer;
             if fb.report(d.set_keycode(layer, r, c, kc), || {
                 tr("Key changed: {a} → {b} (layer {n}).", "Đã đổi phím: {a} → {b} (lớp {n}).")
-                    .replace("{a}", &describe(old))
-                    .replace("{b}", &describe(kc))
+                    .replace("{a}", &concise_key_name(old))
+                    .replace("{b}", &concise_key_name(kc))
                     .replace("{n}", &layer.to_string())
             }) {
                 s.undo.push(KeyEdit { layer, row: r, col: c, old });
+            }
+        }
+    }
+}
+
+fn concise_key_name(kc: u16) -> String {
+    match kc {
+        0x0000 => tr("None", "Trống").into(),
+        0x0001 => tr("Transparent", "Trong suốt").into(),
+        _ => {
+            if let Some((kind, n)) = layer_key(kc) {
+                layer_button_label(kind, n)
+            } else {
+                short_label(kc).replace('\n', " ")
             }
         }
     }
@@ -553,7 +629,7 @@ fn undo_last(d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &mut Feedback) {
     let Some(e) = s.undo.pop() else { return };
     let r = d.set_keycode(e.layer, e.row, e.col, e.old);
     if fb.report(r, || {
-        tr("Undone: the key is {k} again.", "Đã hoàn tác: phím trở lại {k}.").replace("{k}", &describe(e.old))
+        tr("Undone: the key is {k} again.", "Đã hoàn tác: phím trở lại {k}.").replace("{k}", &concise_key_name(e.old))
     }) {
         s.layer = e.layer;
         s.selected = Some((e.row, e.col));
@@ -569,7 +645,7 @@ fn draw_keyboard(
     st: &QmkState,
     layer: usize,
     selected: Option<(usize, usize)>,
-    seen: Option<&Vec<Vec<bool>>>,
+    seen: Option<&[Vec<bool>]>,
 ) -> Option<(usize, usize)> {
     let layout = &st.layout;
     if layout.is_empty() {
@@ -579,8 +655,8 @@ fn draw_keyboard(
     let tester = seen.is_some();
     let max_x = layout.iter().map(|k| k.x + k.w).fold(1.0f32, f32::max);
     let max_y = layout.iter().map(|k| k.y + k.h).fold(1.0f32, f32::max);
-    let avail_w = (ui.available_width() - 34.0).max(400.0);
-    let unit = (avail_w / max_x).clamp(34.0, 50.0);
+    let avail_w = (ui.available_width() - 34.0).max(260.0);
+    let unit = (avail_w / max_x).clamp(24.0, 50.0);
     let size = Vec2::new(max_x * unit + 16.0, max_y * unit + 16.0);
     let mut clicked = None;
 
@@ -590,80 +666,98 @@ fn draw_keyboard(
         .stroke(Stroke::new(1.0_f32, pal::BORDER))
         .inner_margin(8.0)
         .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let origin = rect.min + Vec2::new(8.0, 8.0);
-            let painter = ui.painter_at(rect);
-            for k in layout {
-                let gap = 3.0;
-                let krect = Rect::from_min_max(
-                    Pos2::new(origin.x + k.x * unit + gap, origin.y + k.y * unit + gap),
-                    Pos2::new(origin.x + (k.x + k.w) * unit - gap, origin.y + (k.y + k.h) * unit - gap),
-                );
-                let id = ui.make_persistent_id(("kb_key", k.row, k.col, tester));
-                let sense = if tester { Sense::hover() } else { Sense::click() };
-                let resp = ui.interact(krect, id, sense);
+            egui::ScrollArea::horizontal()
+                .id_salt(("kb_board_h", tester))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let origin = rect.min + Vec2::new(8.0, 8.0);
+                    let painter = ui.painter_at(rect);
+                    let font_size = if unit < 32.0 {
+                        9.5
+                    } else if unit < 42.0 {
+                        11.0
+                    } else {
+                        12.5
+                    };
+                    for k in layout {
+                        let gap = 3.0;
+                        let krect = Rect::from_min_max(
+                            Pos2::new(origin.x + k.x * unit + gap, origin.y + k.y * unit + gap),
+                            Pos2::new(origin.x + (k.x + k.w) * unit - gap, origin.y + (k.y + k.h) * unit - gap),
+                        );
+                        let id = ui.make_persistent_id(("kb_key", k.row, k.col, tester));
+                        let sense = if tester { Sense::hover() } else { Sense::click() };
+                        let resp = ui.interact(krect, id, sense);
 
-                let kc = keycode_at(st, layer, k.row, k.col);
-                let pressed = tester
-                    && st.matrix_pressed.get(k.row).and_then(|r| r.get(k.col)).copied().unwrap_or(false);
-                let was_seen = seen
-                    .and_then(|s| s.get(k.row))
-                    .and_then(|r| r.get(k.col))
-                    .copied()
-                    .unwrap_or(false);
-                let is_sel = !tester && selected == Some((k.row, k.col));
+                        let kc = keycode_at(st, layer, k.row, k.col);
+                        let pressed = tester
+                            && st.matrix_pressed.get(k.row).and_then(|r| r.get(k.col)).copied().unwrap_or(false);
+                        let was_seen = seen
+                            .and_then(|s| s.get(k.row))
+                            .and_then(|r| r.get(k.col))
+                            .copied()
+                            .unwrap_or(false);
+                        let is_sel = !tester && selected == Some((k.row, k.col));
 
-                // Transparent keys on upper layers show the base-layer key, dimmed.
-                let (label, dim) = match kc {
-                    0x0000 => (String::new(), true),
-                    0x0001 if layer > 0 => (short_label(keycode_at(st, 0, k.row, k.col)), true),
-                    0x0001 => (String::new(), true),
-                    _ => (short_label(kc), false),
-                };
+                        // Transparent keys on upper layers show the base-layer key, dimmed.
+                        let (label, dim) = match kc {
+                            0x0000 => (std::borrow::Cow::Borrowed(""), true),
+                            0x0001 if layer > 0 => (short_label(keycode_at(st, 0, k.row, k.col)), true),
+                            0x0001 => (std::borrow::Cow::Borrowed(""), true),
+                            _ => (short_label(kc), false),
+                        };
 
-                let fill = if pressed {
-                    pal::OK
-                } else if is_sel {
-                    pal::ACCENT_DIM
-                } else if !tester && resp.hovered() {
-                    Color32::from_rgb(56, 62, 74)
-                } else if was_seen {
-                    Color32::from_rgb(30, 58, 44)
-                } else if dim {
-                    Color32::from_rgb(30, 33, 40)
-                } else {
-                    Color32::from_rgb(42, 46, 55)
-                };
-                let stroke = if is_sel {
-                    Stroke::new(2.0_f32, pal::ACCENT)
-                } else if pressed || was_seen {
-                    Stroke::new(1.5_f32, pal::OK)
-                } else {
-                    Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 80))
-                };
-                painter.rect(krect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
-                let text_col = if pressed {
-                    Color32::BLACK
-                } else if dim {
-                    pal::FAINT
-                } else {
-                    pal::TEXT
-                };
-                painter.text(
-                    krect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::proportional(if unit < 42.0 { 11.0 } else { 12.5 }),
-                    text_col,
-                );
+                        let fill = if pressed {
+                            pal::OK
+                        } else if is_sel {
+                            pal::ACCENT_DIM
+                        } else if !tester && resp.hovered() {
+                            Color32::from_rgb(56, 62, 74)
+                        } else if was_seen {
+                            Color32::from_rgb(30, 58, 44)
+                        } else if dim {
+                            Color32::from_rgb(30, 33, 40)
+                        } else {
+                            Color32::from_rgb(42, 46, 55)
+                        };
+                        let stroke = if is_sel {
+                            Stroke::new(2.0_f32, pal::ACCENT)
+                        } else if !tester && resp.has_focus() {
+                            Stroke::new(1.5_f32, pal::ACCENT)
+                        } else if pressed || was_seen {
+                            Stroke::new(1.5_f32, pal::OK)
+                        } else {
+                            Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 80))
+                        };
+                        painter.rect(krect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+                        let text_col = if pressed {
+                            Color32::BLACK
+                        } else if dim {
+                            pal::FAINT
+                        } else {
+                            pal::TEXT
+                        };
+                        if !label.is_empty() {
+                            painter.with_clip_rect(krect.shrink(2.0)).text(
+                                krect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label.as_ref(),
+                                egui::FontId::proportional(font_size),
+                                text_col,
+                            );
+                        }
 
-                if !tester {
-                    let resp = resp.on_hover_text(describe(kc));
-                    if resp.clicked() {
-                        clicked = Some((k.row, k.col));
+                        if !tester {
+                            let resp = resp.on_hover_ui(move |ui| {
+                                ui.label(describe(kc));
+                            });
+                            if resp.clicked() {
+                                clicked = Some((k.row, k.col));
+                            }
+                        }
                     }
-                }
-            }
+                });
         });
     clicked
 }
@@ -685,7 +779,13 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
         s.macros_saved = Some(d.state.macros.clone());
     }
     let dirty = s.macros_saved.as_ref() != Some(&d.state.macros);
-    let used: usize = d.state.macros.iter().map(|m| m.len() + 1).sum();
+    let used: usize = d
+        .state
+        .macros
+        .iter()
+        .enumerate()
+        .map(|(i, m)| d.state.macro_raw.get(i).and_then(|o| o.as_ref()).map_or(m.len(), |b| b.len()) + 1)
+        .sum();
     let cap = d.state.macro_buffer_size;
     let fits = used <= cap;
 
@@ -699,7 +799,7 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             "Macro sẽ gõ ra đoạn chữ bạn nhập ở đây. Để dùng: vào Sơ đồ phím, chọn một phím rồi chọn macro trong nhóm “Macro”.",
         )),
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(w::muted(tr("Memory used", "Bộ nhớ đã dùng")));
                 let frac = (used as f32 / cap as f32).min(1.0);
                 ui.add(
@@ -709,7 +809,14 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                         .corner_radius(CornerRadius::same(3))
                         .fill(if fits { pal::ACCENT } else { pal::DANGER }),
                 );
-                ui.label(RichText::new(format!("{used} / {cap} bytes")).color(pal::TEXT));
+                ui.label(
+                    RichText::new(
+                        tr("{u} / {c} bytes", "{u} / {c} byte")
+                            .replace("{u}", &used.to_string())
+                            .replace("{c}", &cap.to_string()),
+                    )
+                    .color(pal::TEXT),
+                );
             });
             if !fits {
                 ui.label(
@@ -723,10 +830,16 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             ui.add_space(6.0);
 
             let width = (ui.available_width() - 60.0).max(200.0);
+            let raw_flags: Vec<bool> = (0..d.state.macros.len())
+                .map(|i| {
+                    d.state.macro_raw.get(i).and_then(|o| o.as_ref()).is_some()
+                        || has_key_actions(&d.state.macros[i])
+                })
+                .collect();
             egui::Grid::new("kb_macros").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (i, m) in d.state.macros.iter_mut().enumerate() {
                     ui.label(w::strong(format!("M{i}"), 14.0));
-                    if has_key_actions(m) {
+                    if raw_flags[i] {
                         ui.label(w::small_muted(tr(
                             "Contains key actions — edit this one in VIA.",
                             "Có thao tác phím đặc biệt — hãy sửa macro này bằng VIA.",
@@ -800,11 +913,14 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
     }
     let kind_label = match l.kind {
         QmkLightingKind::Backlight => tr("Single-color backlight", "Đèn nền một màu"),
-        QmkLightingKind::RgbLight => tr("RGB underglow", "Đèn RGB gầm phím"),
+        QmkLightingKind::RgbLight => tr("RGB underglow", "Đèn RGB viền gầm"),
         QmkLightingKind::RgbMatrix => tr("Per-key RGB", "RGB từng phím"),
         QmkLightingKind::None => "",
     };
 
+    let throttle_ready = s
+        .last_lighting_send
+        .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
     let mut changed: Option<Result<(), String>> = None;
     w::section(ui, &format!("{} · {}", tr("Lighting", "Đèn"), kind_label), None, |ui| {
         w::setting_row(ui, tr("Brightness", "Độ sáng"), None, |ui| {
@@ -814,7 +930,8 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
                     .custom_formatter(|x, _| format!("{:.0}%", x / 255.0 * 100.0))
                     .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|p| p / 100.0 * 255.0)),
             );
-            if r.changed() {
+            if v != l.brightness && (w::commit_now(&r) || throttle_ready) {
+                s.last_lighting_send = Some(Instant::now());
                 changed = Some(d.set_lighting_brightness(v));
             }
         });
@@ -856,7 +973,9 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
 
         w::setting_row(ui, tr("Effect speed", "Tốc độ hiệu ứng"), None, |ui| {
             let mut v = l.speed;
-            if ui.add(egui::Slider::new(&mut v, 0..=255).show_value(false)).changed() {
+            let r = ui.add(egui::Slider::new(&mut v, 0..=255).show_value(false));
+            if v != l.speed && (w::commit_now(&r) || throttle_ready) {
+                s.last_lighting_send = Some(Instant::now());
                 changed = Some(d.set_lighting_speed(v));
             }
         });
@@ -871,10 +990,12 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
             ));
             w::swatch(ui, preview, false);
             ui.vertical(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(90.0, 200.0);
                 let (mut hue, mut sat) = (l.hue, l.sat);
                 let rh = ui.add(egui::Slider::new(&mut hue, 0..=255).text(tr("hue", "sắc màu")).show_value(false));
                 let rs = ui.add(egui::Slider::new(&mut sat, 0..=255).text(tr("saturation", "độ đậm")).show_value(false));
-                if rh.changed() || rs.changed() {
+                if (hue != l.hue || sat != l.sat) && (w::commit_now(&rh) || w::commit_now(&rs) || throttle_ready) {
+                    s.last_lighting_send = Some(Instant::now());
                     changed = Some(d.set_lighting_color(hue, sat));
                 }
             });
@@ -888,7 +1009,7 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
         }
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(s.lighting_dirty, w::primary_button(tr("Save to keyboard", "Lưu vào bàn phím")))
             .clicked()
@@ -898,7 +1019,9 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
             }
         }
         if s.lighting_dirty {
-            ui.label(RichText::new(tr("Unsaved changes", "Có thay đổi chưa lưu")).color(pal::WARN));
+            ui.label(RichText::new(tr("You have unsaved changes.", "Có thay đổi chưa lưu.")).color(pal::WARN));
+        } else {
+            ui.label(w::small_muted(tr("Everything is saved.", "Mọi thứ đã được lưu.")));
         }
         w::info_icon(
             ui,
@@ -931,8 +1054,8 @@ fn merge_seen(s: &mut KeyboardUiState, st: &QmkState) {
 
 fn tester_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState) {
     let tester_help = tr(
-        "Press Start, then press every key on the real keyboard. A key lights up green while held and stays outlined once it has worked. Keys that never light up may be faulty.",
-        "Bấm Bắt đầu rồi nhấn lần lượt từng phím trên bàn phím thật. Phím sáng xanh khi đang nhấn và giữ viền xanh sau khi đã hoạt động. Phím không bao giờ sáng có thể bị hỏng.",
+        "Press “Start test”, then press every key on the real keyboard. A key lights up green while held and stays outlined once it has worked. Keys that never light up may be faulty.",
+        "Bấm “Bắt đầu kiểm tra” rồi nhấn lần lượt từng phím trên bàn phím thật. Phím sáng xanh khi đang nhấn và giữ viền xanh sau khi đã hoạt động. Phím không bao giờ sáng có thể bị hỏng.",
     );
     let total = d.state.layout.len();
     let seen = d
@@ -941,7 +1064,8 @@ fn tester_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState) {
         .iter()
         .filter(|k| s.tester_seen.get(k.row).and_then(|r| r.get(k.col)).copied().unwrap_or(false))
         .count();
-    ui.horizontal(|ui| {
+    let all_done = total > 0 && seen == total;
+    ui.horizontal_wrapped(|ui| {
         if s.tester_on {
             if ui.add(egui::Button::new(tr("Stop", "Dừng")).min_size(vec2(90.0, 32.0))).clicked() {
                 s.tester_on = false;
@@ -951,20 +1075,27 @@ fn tester_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState) {
             }
         } else if ui.add(w::primary_button(tr("Start test", "Bắt đầu kiểm tra"))).clicked() {
             s.tester_on = true;
+            s.last_matrix_poll = None;
         }
         if ui.add_enabled(seen > 0, egui::Button::new(tr("Clear results", "Xoá kết quả")).min_size(vec2(0.0, 32.0))).clicked() {
             s.tester_seen.clear();
         }
-        ui.label(w::muted(
-            tr("Keys that worked: {a} / {b}", "Phím đã hoạt động: {a} / {b}")
-                .replace("{a}", &seen.to_string())
-                .replace("{b}", &total.to_string()),
-        ));
+        if s.tester_on {
+            w::dot(ui, pal::OK);
+            ui.label(RichText::new(tr("Listening…", "Đang lắng nghe…")).color(pal::OK));
+        }
+        let summary = tr("Keys that worked: {a} / {b}", "Phím đã hoạt động: {a} / {b}")
+            .replace("{a}", &seen.to_string())
+            .replace("{b}", &total.to_string());
+        ui.label(if all_done {
+            RichText::new(summary).color(pal::OK)
+        } else {
+            w::muted(summary)
+        });
         w::info_icon(ui, tester_help);
     });
     ui.add_space(8.0);
-    let seen_map = s.tester_seen.clone();
-    draw_keyboard(ui, &d.state, 0, None, Some(&seen_map));
+    draw_keyboard(ui, &d.state, 0, None, Some(&s.tester_seen));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -990,7 +1121,7 @@ fn device_body(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, prefs
     let lighting = match st.lighting.kind {
         QmkLightingKind::None => tr("None", "Không có"),
         QmkLightingKind::Backlight => tr("Single-color backlight", "Đèn nền một màu"),
-        QmkLightingKind::RgbLight => tr("RGB underglow", "Đèn RGB gầm phím"),
+        QmkLightingKind::RgbLight => tr("RGB underglow", "Đèn RGB viền gầm"),
         QmkLightingKind::RgbMatrix => tr("Per-key RGB", "RGB từng phím"),
     };
     w::info_grid(
@@ -1058,7 +1189,12 @@ fn device_body(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, prefs
             tr("VIA channel", "Kênh VIA"),
             Some(tr("From your firmware's documentation. Usually 0x0A.", "Xem trong tài liệu firmware. Thường là 0x0A.")),
             |ui| {
-                ui.add(egui::DragValue::new(&mut prefs.qmk_he_channel).hexadecimal(2, false, true).range(4..=0x3F));
+                ui.add(
+                    egui::DragValue::new(&mut prefs.qmk_he_channel)
+                        .prefix("0x")
+                        .hexadecimal(2, false, true)
+                        .range(4..=0x3F),
+                );
             },
         );
     }

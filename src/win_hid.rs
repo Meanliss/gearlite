@@ -92,6 +92,9 @@ impl HidApi {
             }
 
             let mut index = 0u32;
+            let mut detail_buf: Vec<u32> = Vec::new();
+            let detail_header_size = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
             loop {
                 let mut iface_data: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface_data.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -116,13 +119,16 @@ impl HidApi {
                     &mut req_size,
                     ptr::null_mut(),
                 );
-                if req_size == 0 {
+                if (req_size as usize) < detail_header_size {
                     continue;
                 }
 
-                let mut buf = vec![0u8; req_size as usize];
-                let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                // Allocate u32-backed buffer so alignment >= 4 is guaranteed for SP_DEVICE_INTERFACE_DETAIL_DATA_W.
+                let words = (req_size as usize).div_ceil(4) + 1;
+                detail_buf.clear();
+                detail_buf.resize(words, 0);
+                let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+                (*detail).cbSize = detail_header_size as u32;
 
                 if SetupDiGetDeviceInterfaceDetailW(
                     dev_info,
@@ -136,19 +142,20 @@ impl HidApi {
                     continue;
                 }
 
-                // Extract null-terminated UTF-16 path
+                // Extract null-terminated UTF-16 path bounded by req_size.
                 let path_ptr = ptr::addr_of!((*detail).DevicePath) as *const u16;
+                let max_u16 = (req_size as usize).saturating_sub(path_offset) / 2;
                 let mut len = 0usize;
-                while *path_ptr.add(len) != 0 {
+                while len < max_u16 && *path_ptr.add(len) != 0 {
                     len += 1;
                 }
                 let wide_slice = std::slice::from_raw_parts(path_ptr, len);
                 let path = String::from_utf16_lossy(wide_slice);
 
-                // Open with access=0 to query attributes/caps without blocking exclusive mice/keyboards
-                let wide_z: Vec<u16> = wide_slice.iter().copied().chain(std::iter::once(0)).collect();
+                // Open with access=0 to query attributes/caps without blocking exclusive mice/keyboards.
+                // `detail_buf` has a trailing zero u32 so `path_ptr` is guaranteed NUL-terminated.
                 let handle = CreateFileW(
-                    wide_z.as_ptr(),
+                    path_ptr,
                     0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     ptr::null(),
@@ -181,8 +188,16 @@ impl HidApi {
                     HidD_FreePreparsedData(preparsed);
                 }
 
-                let manufacturer = query_hid_string(handle, HidD_GetManufacturerString);
-                let product = query_hid_string(handle, HidD_GetProductString);
+                // Skip slow USB string descriptor queries on standard non-vendor HID collections
+                // (all supported VGN / QMK VIA / Sparklink interfaces live on usage pages >= 0xFF00).
+                let (manufacturer, product) = if got_attrs && usage_page >= 0xFF00 {
+                    (
+                        query_hid_string(handle, HidD_GetManufacturerString),
+                        query_hid_string(handle, HidD_GetProductString),
+                    )
+                } else {
+                    (None, None)
+                };
 
                 CloseHandle(handle);
 
@@ -244,6 +259,17 @@ impl HidApi {
 
             let read_event = CreateEventW(ptr::null(), 1, 0, ptr::null());
             let write_event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+            if read_event.is_null() || write_event.is_null() {
+                let err = GetLastError();
+                if !read_event.is_null() {
+                    CloseHandle(read_event);
+                }
+                if !write_event.is_null() {
+                    CloseHandle(write_event);
+                }
+                CloseHandle(handle);
+                return Err(format!("CreateEventW failed (Win32 error {err})"));
+            }
 
             Ok(HidDevice {
                 handle,
@@ -298,7 +324,15 @@ impl Drop for HidDevice {
 
 impl HidDevice {
     pub fn write(&self, data: &[u8]) -> Result<usize, String> {
-        let mut buf = vec![0u8; self.output_report_len.max(data.len())];
+        let total_len = self.output_report_len.max(data.len());
+        let mut stack_buf = [0u8; 128];
+        let mut heap_buf = Vec::new();
+        let buf: &mut [u8] = if total_len <= stack_buf.len() {
+            &mut stack_buf[..total_len]
+        } else {
+            heap_buf.resize(total_len, 0);
+            &mut heap_buf
+        };
         let copy_len = data.len().min(buf.len());
         buf[..copy_len].copy_from_slice(&data[..copy_len]);
 
@@ -312,7 +346,7 @@ impl HidDevice {
                 self.handle,
                 buf.as_ptr(),
                 buf.len() as u32,
-                &mut written,
+                ptr::null_mut(),
                 &mut ov,
             );
             if res == 0 {
@@ -326,16 +360,25 @@ impl HidDevice {
                     let _ = GetOverlappedResult(self.handle, &ov, &mut written, 1);
                     return Err("WriteFile timeout".into());
                 }
-                if GetOverlappedResult(self.handle, &ov, &mut written, 0) == 0 {
-                    return Err(format!("WriteFile GetOverlappedResult error {}", GetLastError()));
-                }
+            }
+            if GetOverlappedResult(self.handle, &ov, &mut written, 0) == 0 {
+                return Err(format!("WriteFile GetOverlappedResult error {}", GetLastError()));
             }
             Ok(written as usize)
         }
     }
 
     pub fn read_timeout(&self, out: &mut [u8], timeout_ms: i32) -> Result<usize, String> {
-        let mut raw = vec![0u8; self.input_report_len];
+        let report_len = self.input_report_len;
+        let mut stack_raw = [0u8; 128];
+        let mut heap_raw = Vec::new();
+        let raw: &mut [u8] = if report_len <= stack_raw.len() {
+            &mut stack_raw[..report_len]
+        } else {
+            heap_raw.resize(report_len, 0);
+            &mut heap_raw
+        };
+
         unsafe {
             ResetEvent(self.read_event);
             let mut ov: OVERLAPPED = std::mem::zeroed();
@@ -346,7 +389,7 @@ impl HidDevice {
                 self.handle,
                 raw.as_mut_ptr(),
                 raw.len() as u32,
-                &mut bytes_read,
+                ptr::null_mut(),
                 &mut ov,
             );
             if res == 0 {
@@ -357,20 +400,22 @@ impl HidDevice {
                 let wait = WaitForSingleObject(self.read_event, timeout_ms.max(0) as u32);
                 if wait == WAIT_TIMEOUT {
                     CancelIoEx(self.handle, &ov);
-                    let _ = GetOverlappedResult(self.handle, &ov, &mut bytes_read, 1);
-                    return Ok(0);
-                }
-                if wait != WAIT_OBJECT_0 {
+                    // If the IRP completed right before CancelIoEx, deliver it rather than dropping it.
+                    if GetOverlappedResult(self.handle, &ov, &mut bytes_read, 1) == 0 || bytes_read == 0 {
+                        return Ok(0);
+                    }
+                } else if wait != WAIT_OBJECT_0 {
                     CancelIoEx(self.handle, &ov);
                     let _ = GetOverlappedResult(self.handle, &ov, &mut bytes_read, 1);
                     return Err(format!("ReadFile wait failed ({wait})"));
-                }
-                if GetOverlappedResult(self.handle, &ov, &mut bytes_read, 0) == 0 {
+                } else if GetOverlappedResult(self.handle, &ov, &mut bytes_read, 0) == 0 {
                     return Err(format!("ReadFile GetOverlappedResult error {}", GetLastError()));
                 }
+            } else if GetOverlappedResult(self.handle, &ov, &mut bytes_read, 0) == 0 {
+                return Err(format!("ReadFile GetOverlappedResult error {}", GetLastError()));
             }
 
-            let n = bytes_read as usize;
+            let n = (bytes_read as usize).min(raw.len());
             if n == 0 {
                 return Ok(0);
             }

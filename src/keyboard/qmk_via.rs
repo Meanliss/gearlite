@@ -115,6 +115,8 @@ pub struct QmkState {
     pub macro_count: usize,
     pub macro_buffer_size: usize,
     pub macros: Vec<String>,
+    /// Preserves raw bytes for non-text VIA action macros so saving other slots never corrupts them.
+    pub macro_raw: Vec<Option<Vec<u8>>>,
     pub lighting: QmkLightingState,
     /// Live matrix state bits (true = currently pressed)
     pub matrix_pressed: Vec<Vec<bool>>,
@@ -142,6 +144,7 @@ impl Default for QmkState {
             macro_count: 0,
             macro_buffer_size: 0,
             macros: Vec::new(),
+            macro_raw: Vec::new(),
             lighting: QmkLightingState::default(),
             matrix_pressed: Vec::new(),
             he_custom_channel: None,
@@ -197,7 +200,11 @@ impl QmkViaDriver {
         self.state.product_name = product;
         self.state.manufacturer = manufacturer;
 
-        self.refresh_all()?;
+        if let Err(e) = self.refresh_all() {
+            self.device = None;
+            self.state = QmkState::default();
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -231,20 +238,32 @@ impl QmkViaDriver {
         Ok(resp)
     }
 
+    fn send_recv_checked(&self, payload: &[u8]) -> Result<[u8; VIA_PACKET_SIZE], String> {
+        let cmd = *payload.first().ok_or_else(|| "Empty VIA payload".to_string())?;
+        let resp = self.send_recv(payload)?;
+        if resp[0] == 0xFF {
+            return Err(format!("Keyboard does not support VIA command 0x{cmd:02X}"));
+        }
+        if resp[0] != cmd {
+            return Err(format!("Unexpected VIA reply 0x{:02X} for cmd 0x{cmd:02X}", resp[0]));
+        }
+        Ok(resp)
+    }
+
     pub fn refresh_all(&mut self) -> Result<(), String> {
         // 1. Protocol version
-        let proto = self.send_recv(&[ViaCmd::GetProtocolVersion as u8])?;
+        let proto = self.send_recv_checked(&[ViaCmd::GetProtocolVersion as u8])?;
         self.state.protocol_version = ((proto[1] as u16) << 8) | (proto[2] as u16);
 
         // 2. Layer count
-        let lc = self.send_recv(&[ViaCmd::DynamicKeymapGetLayerCount as u8])?;
+        let lc = self.send_recv_checked(&[ViaCmd::DynamicKeymapGetLayerCount as u8])?;
         self.state.layer_count = (lc[1] as usize).clamp(1, 16);
 
         // 3. Uptime & Layout options
-        if let Ok(up) = self.send_recv(&[ViaCmd::GetKeyboardValue as u8, 0x01]) {
+        if let Ok(up) = self.send_recv_checked(&[ViaCmd::GetKeyboardValue as u8, 0x01]) {
             self.state.uptime_ms = u32::from_be_bytes([up[2], up[3], up[4], up[5]]);
         }
-        if let Ok(lo) = self.send_recv(&[ViaCmd::GetKeyboardValue as u8, 0x02]) {
+        if let Ok(lo) = self.send_recv_checked(&[ViaCmd::GetKeyboardValue as u8, 0x02]) {
             self.state.layout_options = u32::from_be_bytes([lo[2], lo[3], lo[4], lo[5]]);
         }
 
@@ -262,10 +281,10 @@ impl QmkViaDriver {
         }
 
         // 7. Read Macros
-        if let Ok(mc) = self.send_recv(&[ViaCmd::MacroGetCount as u8]) {
+        if let Ok(mc) = self.send_recv_checked(&[ViaCmd::MacroGetCount as u8]) {
             self.state.macro_count = mc[1] as usize;
         }
-        if let Ok(ms) = self.send_recv(&[ViaCmd::MacroGetBufferSize as u8]) {
+        if let Ok(ms) = self.send_recv_checked(&[ViaCmd::MacroGetBufferSize as u8]) {
             self.state.macro_buffer_size = ((ms[1] as usize) << 8) | (ms[2] as usize);
         }
         let _ = self.read_macros();
@@ -328,7 +347,14 @@ impl QmkViaDriver {
         let layers = self.state.layer_count;
         let rows = self.state.rows;
         let cols = self.state.cols;
-        let total_bytes = layers * rows * cols * 2;
+        let total_bytes = layers
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(cols))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "Keymap matrix dimensions overflow".to_string())?;
+        if total_bytes > u16::MAX as usize {
+            return Err(format!("Keymap buffer too large ({total_bytes} bytes)"));
+        }
 
         // Use fast VIA bulk buffer read (0x12) in 28-byte chunks
         let mut raw = vec![0u8; total_bytes];
@@ -444,17 +470,34 @@ impl QmkViaDriver {
         let v: serde_json::Value =
             serde_json::from_str(json_text).map_err(|e| format!("Invalid JSON: {e}"))?;
 
-        if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-            self.state.layout_name = name.to_string();
-        }
+        let new_name = v
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string());
+        let mut new_rows = self.state.rows;
+        let mut new_cols = self.state.cols;
         if let Some(mat) = v.get("matrix") {
             if let (Some(r), Some(c)) = (
                 mat.get("rows").and_then(|x| x.as_u64()),
                 mat.get("cols").and_then(|x| x.as_u64()),
             ) {
-                self.state.rows = r as usize;
-                self.state.cols = c as usize;
+                if !(1..=32).contains(&r) || !(1..=32).contains(&c) {
+                    return Err(format!("Unsupported matrix dimensions ({r}x{c}) in VIA JSON"));
+                }
+                new_rows = r as usize;
+                new_cols = c as usize;
             }
+        }
+        let total_bytes = self
+            .state
+            .layer_count
+            .max(1)
+            .checked_mul(new_rows)
+            .and_then(|x| x.checked_mul(new_cols))
+            .and_then(|x| x.checked_mul(2))
+            .unwrap_or(usize::MAX);
+        if total_bytes > u16::MAX as usize {
+            return Err("Matrix dimensions in VIA JSON exceed VIA keymap buffer limit".into());
         }
 
         let keymap = v
@@ -516,9 +559,27 @@ impl QmkViaDriver {
         if parsed.is_empty() {
             return Err("No valid matrix keys found in VIA JSON".into());
         }
+
+        let prev_name = self.state.layout_name.clone();
+        let prev_rows = self.state.rows;
+        let prev_cols = self.state.cols;
+        let prev_layout = self.state.layout.clone();
+
+        if let Some(name) = new_name {
+            self.state.layout_name = name;
+        }
+        self.state.rows = new_rows;
+        self.state.cols = new_cols;
         self.state.layout = parsed;
+
         if self.state.connected {
-            self.read_all_keymaps()?;
+            if let Err(e) = self.read_all_keymaps() {
+                self.state.layout_name = prev_name;
+                self.state.rows = prev_rows;
+                self.state.cols = prev_cols;
+                self.state.layout = prev_layout;
+                return Err(e);
+            }
             self.state.matrix_pressed = vec![vec![false; self.state.cols]; self.state.rows];
         }
         Ok(())
@@ -559,7 +620,7 @@ impl QmkViaDriver {
     pub fn set_lighting_brightness(&mut self, val: u8) -> Result<(), String> {
         let ch = self.state.lighting.kind.channel();
         if ch == 0 { return Ok(()); }
-        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 1, val])?;
+        self.send_recv_checked(&[ViaCmd::CustomSetValue as u8, ch, 1, val])?;
         self.state.lighting.brightness = val;
         Ok(())
     }
@@ -567,7 +628,7 @@ impl QmkViaDriver {
     pub fn set_lighting_effect(&mut self, val: u8) -> Result<(), String> {
         let ch = self.state.lighting.kind.channel();
         if ch == 0 { return Ok(()); }
-        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 2, val])?;
+        self.send_recv_checked(&[ViaCmd::CustomSetValue as u8, ch, 2, val])?;
         self.state.lighting.effect = val;
         Ok(())
     }
@@ -575,7 +636,7 @@ impl QmkViaDriver {
     pub fn set_lighting_speed(&mut self, val: u8) -> Result<(), String> {
         let ch = self.state.lighting.kind.channel();
         if ch == 0 { return Ok(()); }
-        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 3, val])?;
+        self.send_recv_checked(&[ViaCmd::CustomSetValue as u8, ch, 3, val])?;
         self.state.lighting.speed = val;
         Ok(())
     }
@@ -583,7 +644,7 @@ impl QmkViaDriver {
     pub fn set_lighting_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
         let ch = self.state.lighting.kind.channel();
         if ch == 0 { return Ok(()); }
-        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 4, hue, sat])?;
+        self.send_recv_checked(&[ViaCmd::CustomSetValue as u8, ch, 4, hue, sat])?;
         self.state.lighting.hue = hue;
         self.state.lighting.sat = sat;
         Ok(())
@@ -592,7 +653,7 @@ impl QmkViaDriver {
     pub fn save_lighting(&self) -> Result<(), String> {
         let ch = self.state.lighting.kind.channel();
         if ch == 0 { return Ok(()); }
-        self.send_recv(&[ViaCmd::CustomSave as u8, ch])?;
+        self.send_recv_checked(&[ViaCmd::CustomSave as u8, ch])?;
         Ok(())
     }
 
@@ -603,6 +664,7 @@ impl QmkViaDriver {
         let buf_size = self.state.macro_buffer_size.min(4096);
         if count == 0 || buf_size == 0 {
             self.state.macros.clear();
+            self.state.macro_raw.clear();
             return Ok(());
         }
         let mut raw = vec![0u8; buf_size];
@@ -611,7 +673,7 @@ impl QmkViaDriver {
         let mut null_seen = 0usize;
         while offset < buf_size && null_seen < count {
             let chunk = (buf_size - offset).min(28);
-            let resp = self.send_recv(&[
+            let resp = self.send_recv_checked(&[
                 ViaCmd::MacroGetBuffer as u8,
                 (offset >> 8) as u8,
                 (offset & 0xFF) as u8,
@@ -628,14 +690,27 @@ impl QmkViaDriver {
         }
 
         let mut macros = Vec::with_capacity(count);
+        let mut macro_raw = Vec::with_capacity(count);
         let mut start = 0usize;
         for _ in 0..count {
             let end = raw[start..].iter().position(|&b| b == 0).map(|p| start + p).unwrap_or(raw.len());
-            let s = String::from_utf8_lossy(&raw[start..end]).to_string();
-            macros.push(s);
+            let slot = &raw[start..end];
+            let has_action_bytes = slot.iter().any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'));
+            match std::str::from_utf8(slot) {
+                Ok(s) if !has_action_bytes => {
+                    macros.push(s.to_string());
+                    macro_raw.push(None);
+                }
+                _ => {
+                    // Keep exact raw bytes so writing other text macros never corrupts VIA action macros.
+                    macros.push(String::from_utf8_lossy(slot).to_string());
+                    macro_raw.push(Some(slot.to_vec()));
+                }
+            }
             start = (end + 1).min(raw.len());
         }
         self.state.macros = macros;
+        self.state.macro_raw = macro_raw;
         Ok(())
     }
 
@@ -645,8 +720,12 @@ impl QmkViaDriver {
             return Err("Keyboard has 0 macro buffer".into());
         }
         let mut raw = Vec::new();
-        for m in &self.state.macros {
-            raw.extend_from_slice(m.as_bytes());
+        for (i, m) in self.state.macros.iter().enumerate() {
+            if let Some(Some(bytes)) = self.state.macro_raw.get(i) {
+                raw.extend_from_slice(bytes);
+            } else {
+                raw.extend_from_slice(m.as_bytes());
+            }
             raw.push(0);
         }
         if raw.len() > buf_size {
@@ -663,7 +742,7 @@ impl QmkViaDriver {
                 chunk as u8,
             ];
             pkt.extend_from_slice(&raw[offset..offset + chunk]);
-            self.send_recv(&pkt)?;
+            self.send_recv_checked(&pkt)?;
             offset += chunk;
         }
         Ok(())
@@ -679,13 +758,21 @@ impl QmkViaDriver {
         if resp[0] != ViaCmd::GetKeyboardValue as u8 {
             return Ok(());
         }
+        if self.state.matrix_pressed.len() != self.state.rows
+            || self.state.matrix_pressed.first().map(|r| r.len()) != Some(self.state.cols)
+        {
+            self.state.matrix_pressed = vec![vec![false; self.state.cols]; self.state.rows];
+        }
         let bytes_per_row = (self.state.cols + 7) / 8;
         for r in 0..self.state.rows {
             let row_off = 2 + r * bytes_per_row;
-            if row_off + bytes_per_row > resp.len() {
+            if row_off + bytes_per_row > resp.len() || r >= self.state.matrix_pressed.len() {
                 break;
             }
             for c in 0..self.state.cols {
+                if c >= self.state.matrix_pressed[r].len() {
+                    break;
+                }
                 // QMK VIA packs matrix row bits big-endian per row
                 let byte_idx = bytes_per_row - 1 - (c / 8);
                 let bit = c % 8;
@@ -699,13 +786,13 @@ impl QmkViaDriver {
     #[allow(dead_code)]
     pub fn set_layout_options(&mut self, opts: u32) -> Result<(), String> {
         let b = opts.to_be_bytes();
-        self.send_recv(&[ViaCmd::SetKeyboardValue as u8, 0x02, b[0], b[1], b[2], b[3]])?;
+        self.send_recv_checked(&[ViaCmd::SetKeyboardValue as u8, 0x02, b[0], b[1], b[2], b[3]])?;
         self.state.layout_options = opts;
         Ok(())
     }
 
     pub fn eeprom_reset(&mut self) -> Result<(), String> {
-        self.send_recv(&[ViaCmd::EepromReset as u8])?;
+        self.send_recv_checked(&[ViaCmd::EepromReset as u8])?;
         std::thread::sleep(std::time::Duration::from_millis(250));
         self.refresh_all()
     }
@@ -714,11 +801,11 @@ impl QmkViaDriver {
     pub fn send_he_custom_value(&self, channel: u8, value_id: u8, data: &[u8]) -> Result<[u8; VIA_PACKET_SIZE], String> {
         let mut pkt = vec![ViaCmd::CustomSetValue as u8, channel, value_id];
         pkt.extend_from_slice(data);
-        self.send_recv(&pkt)
+        self.send_recv_checked(&pkt)
     }
 
     pub fn save_he_custom_channel(&self, channel: u8) -> Result<(), String> {
-        self.send_recv(&[ViaCmd::CustomSave as u8, channel])?;
+        self.send_recv_checked(&[ViaCmd::CustomSave as u8, channel])?;
         Ok(())
     }
 }

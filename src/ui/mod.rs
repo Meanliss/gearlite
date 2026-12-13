@@ -105,10 +105,13 @@ pub struct GearLiteApp {
     hide_to_tray: bool,
 
     ram_mb: f32,
+    tray_running: bool,
+    settings_adv_open: bool,
     last_ram_check: Instant,
     last_battery_poll: Instant,
     last_wake_poll: Instant,
-    wake_poll_failed: bool,
+    wake_poll_backoff: bool,
+    poll_err_streak: u8,
 
     #[cfg(debug_assertions)]
     tour: Option<demo::Tour>,
@@ -150,10 +153,13 @@ impl GearLiteApp {
             hide_to_tray: false,
             prefs,
             ram_mb: platform::current_ram_mb(),
+            tray_running: !demo && platform::is_mutex_held(platform::MUTEX_TRAY),
+            settings_adv_open: false,
             last_ram_check: Instant::now(),
             last_battery_poll: Instant::now(),
             last_wake_poll: Instant::now(),
-            wake_poll_failed: false,
+            wake_poll_backoff: false,
+            poll_err_streak: 0,
             #[cfg(debug_assertions)]
             tour: None,
         };
@@ -216,7 +222,7 @@ impl GearLiteApp {
                         errors.push(format!("HE: {e}"));
                     }
                 }
-                None => errors.push("Windows HID unavailable".into()),
+                None => errors.push(tr("Windows HID unavailable", "Không truy cập được Windows HID").into()),
             }
             let _ = tx.send(ScanResult { mouse, qmk, sparklink, errors });
             ctx.request_repaint();
@@ -240,7 +246,8 @@ impl GearLiteApp {
         self.qmk = res.qmk;
         self.sparklink = res.sparklink;
         self.reset_device_ui();
-        self.wake_poll_failed = false;
+        self.wake_poll_backoff = false;
+        self.poll_err_streak = 0;
         self.last_battery_poll = Instant::now();
         if !self.user_picked_page {
             self.pick_landing_page();
@@ -314,8 +321,18 @@ impl GearLiteApp {
     fn set_lang(&mut self, lang: Lang) {
         self.prefs.lang = Some(lang);
         i18n::set_lang(lang);
-        if self.autostart_enabled {
-            let _ = platform::set_autostart(true, lang.code());
+        if !self.demo {
+            if self.autostart_enabled {
+                let _ = platform::set_autostart(true, lang.code());
+            }
+            if platform::is_mutex_held(platform::MUTEX_TRAY) {
+                platform::stop_tray_daemon();
+                let code = lang.code();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    platform::ensure_tray_daemon_running(code);
+                });
+            }
         }
     }
 
@@ -329,59 +346,101 @@ impl GearLiteApp {
         if m.state.connected && m.state.online && self.last_battery_poll.elapsed() >= BATTERY_POLL {
             self.last_battery_poll = Instant::now();
             let before = (m.state.battery_charging, m.state.battery_level, m.state.current_dpi_stage);
-            let flags = m.poll_status().unwrap_or(0);
-            if flags & status::BATTERY == 0 {
-                let _ = m.refresh_battery();
-            }
-            if flags & status::PROFILE != 0 {
-                self.mouse_ui.on_reload(&m.state);
-                self.fb.info(
-                    tr("Profile {n} was selected on the mouse.", "Đã chuyển sang cấu hình {n} trên chuột.")
-                        .replace("{n}", &(m.state.profile + 1).to_string()),
-                );
-            } else if flags & status::DPI != 0 && before.2 != m.state.current_dpi_stage {
-                let i = m.state.current_dpi_stage as usize;
-                self.fb.info(
-                    tr("DPI button pressed: level {n} ({v} DPI).", "Đã bấm nút DPI: mức {n} ({v} DPI).")
-                        .replace("{n}", &(i + 1).to_string())
-                        .replace("{v}", &m.state.dpis[i.min(7)].x.to_string()),
-                );
-            }
-            if m.state.online {
-                match (before.0, m.state.battery_charging) {
-                    (false, true) => self.fb.info(tr("Charger connected.", "Đã cắm sạc.")),
-                    (true, false) => self.fb.info(tr("Charger disconnected.", "Đã rút sạc.")),
-                    _ => {}
+            let mut poll_err: Option<String> = None;
+            let flags = match m.poll_status() {
+                Ok(f) => f,
+                Err(e) => {
+                    poll_err = Some(e);
+                    0
                 }
-                if m.state.battery_charging && before.1 < 100 && m.state.battery_level == 100 {
-                    self.fb.ok(tr("The mouse is fully charged.", "Chuột đã sạc đầy pin."));
+            };
+            if poll_err.is_none() && flags & status::BATTERY == 0 {
+                if let Err(e) = m.refresh_battery() {
+                    poll_err = Some(e);
+                }
+            }
+            if let Some(e) = poll_err {
+                self.poll_err_streak = self.poll_err_streak.saturating_add(1);
+                if self.poll_err_streak >= 3 {
+                    let name = m.state.product_name.clone();
+                    m.disconnect();
+                    self.poll_err_streak = 0;
+                    self.fb.error(
+                        tr("{d} was disconnected.", "{d} đã ngắt kết nối.").replace("{d}", &name),
+                        Some(e),
+                    );
+                }
+            } else {
+                self.poll_err_streak = 0;
+                if flags & status::PROFILE != 0 {
+                    self.mouse_ui.on_reload(&m.state);
+                    self.fb.info(
+                        tr("Profile {n} was selected on the mouse.", "Đã chuyển sang cấu hình {n} trên chuột.")
+                            .replace("{n}", &(m.state.profile + 1).to_string()),
+                    );
+                } else if flags & status::DPI != 0 && before.2 != m.state.current_dpi_stage {
+                    let i = m.state.current_dpi_stage as usize;
+                    self.fb.info(
+                        tr("DPI button pressed: level {n} ({v} DPI).", "Đã bấm nút DPI: mức {n} ({v} DPI).")
+                            .replace("{n}", &(i + 1).to_string())
+                            .replace("{v}", &m.state.dpis[i.min(7)].x.to_string()),
+                    );
+                }
+                if m.state.online {
+                    match (before.0, m.state.battery_charging) {
+                        (false, true) => self.fb.info(tr("Charger connected.", "Đã cắm sạc.")),
+                        (true, false) => self.fb.info(tr("Charger disconnected.", "Đã rút sạc.")),
+                        _ => {}
+                    }
+                    if m.state.battery_charging && before.1 < 100 && m.state.battery_level == 100 {
+                        self.fb.ok(tr("The mouse is fully charged.", "Chuột đã sạc đầy pin."));
+                    }
                 }
             }
         }
-        // A receiver whose mouse is asleep: check now and then while the mouse page is open,
-        // and load everything the moment the mouse answers.
+        // A receiver whose mouse is asleep: send a cheap `DeviceOnLine` probe first and only
+        // run `refresh_all()` once the mouse actually wakes up. Back off to 10 s after errors.
+        let wake_interval = if self.wake_poll_backoff {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(3)
+        };
         if m.state.connected
             && !m.state.online
             && self.page == Page::Mouse
-            && !self.wake_poll_failed
-            && self.last_wake_poll.elapsed() >= Duration::from_secs(3)
+            && self.last_wake_poll.elapsed() >= wake_interval
         {
             self.last_wake_poll = Instant::now();
-            match m.refresh_all() {
-                Ok(()) if m.state.online => {
-                    self.mouse_ui.on_reload(&m.state);
-                    self.fb.ok(tr("The mouse woke up and is connected.", "Chuột đã thức và được kết nối."));
+            match m.probe_online() {
+                Ok(true) => match m.refresh_all() {
+                    Ok(()) => {
+                        self.wake_poll_backoff = false;
+                        self.mouse_ui.on_reload(&m.state);
+                        self.fb.ok(tr("The mouse woke up and is connected.", "Chuột đã thức và được kết nối."));
+                    }
+                    Err(e) => {
+                        self.wake_poll_backoff = true;
+                        self.fb.device_error(e);
+                    }
+                },
+                Ok(false) => {
+                    self.wake_poll_backoff = false;
                 }
-                Ok(()) => {}
                 Err(e) => {
-                    self.wake_poll_failed = true;
-                    self.fb.device_error(e);
+                    if !self.wake_poll_backoff {
+                        self.fb.device_error(e);
+                    }
+                    self.wake_poll_backoff = true;
                 }
             }
         }
-        if self.page == Page::Settings && self.last_ram_check.elapsed() >= Duration::from_secs(3) {
+        if self.page == Page::Settings
+            && self.settings_adv_open
+            && self.last_ram_check.elapsed() >= Duration::from_secs(3)
+        {
             self.last_ram_check = Instant::now();
             self.ram_mb = platform::current_ram_mb();
+            self.tray_running = platform::is_mutex_held(platform::MUTEX_TRAY);
         }
     }
 
@@ -417,6 +476,16 @@ impl GearLiteApp {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(w::strong("GearLite", 20.0));
+                    if self.demo {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(pal::CONTROL)
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("DEMO").size(10.0).color(pal::MUTED));
+                            });
+                    }
                 });
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
@@ -448,10 +517,20 @@ impl GearLiteApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_space(4.0);
-                        let opts = [(Lang::Vi, "Tiếng Việt"), (Lang::En, "English")];
-                        if let Some(l) = w::segmented(ui, Some(self.prefs.lang()), &opts) {
-                            self.set_lang(l);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let half = (ui.available_width() - 4.0) * 0.5;
+                        let cur = self.prefs.lang();
+                        for (val, label) in [(Lang::Vi, "Tiếng Việt"), (Lang::En, "English")] {
+                            let selected = cur == val;
+                            let btn = egui::Button::new(
+                                RichText::new(label).color(if selected { egui::Color32::WHITE } else { pal::TEXT }),
+                            )
+                            .fill(if selected { pal::ACCENT } else { pal::CONTROL })
+                            .stroke(if selected { egui::Stroke::NONE } else { egui::Stroke::new(1.0_f32, pal::BORDER) })
+                            .min_size(egui::vec2(half, 30.0));
+                            if ui.add(btn).clicked() && !selected {
+                                self.set_lang(val);
+                            }
                         }
                     });
                     ui.add_space(8.0);
@@ -493,7 +572,7 @@ impl GearLiteApp {
                     let (text, color) = mouse_view::battery_badge(st);
                     Some((text, Some(color)))
                 } else if st.connected {
-                    Some((tr("asleep", "đang ngủ").to_string(), None))
+                    Some((tr("Asleep", "Đang ngủ").to_string(), Some(pal::WARN)))
                 } else {
                     None
                 };
@@ -589,29 +668,30 @@ impl GearLiteApp {
                     )),
                     |ui| {
                         let mut on = self.autostart_enabled;
-                        if w::toggle(ui, &mut on).changed() && !self.demo {
-                            match platform::set_autostart(on, self.prefs.lang().code()) {
-                                Ok(()) => {
-                                    self.autostart_enabled = on;
-                                    self.fb.ok(format!("{title}: {}", if on { tr("on", "bật") } else { tr("off", "tắt") }));
-                                }
-                                Err(e) => {
-                                    self.autostart_enabled = platform::is_autostart_enabled();
-                                    self.fb.error(
-                                        tr("Couldn't change the Windows startup setting.", "Không đổi được cài đặt khởi động cùng Windows."),
-                                        Some(e),
-                                    );
+                        ui.add_enabled_ui(!self.demo, |ui| {
+                            if w::toggle(ui, &mut on).changed() {
+                                match platform::set_autostart(on, self.prefs.lang().code()) {
+                                    Ok(()) => {
+                                        self.autostart_enabled = on;
+                                        self.fb.ok(format!("{title}: {}", if on { tr("on", "bật") } else { tr("off", "tắt") }));
+                                    }
+                                    Err(e) => {
+                                        self.autostart_enabled = platform::is_autostart_enabled();
+                                        self.fb.error(
+                                            tr("Couldn't change the Windows startup setting.", "Không đổi được cài đặt khởi động cùng Windows."),
+                                            Some(e),
+                                        );
+                                    }
                                 }
                             }
-                        }
+                        });
                     },
                 );
             });
 
-            egui::CollapsingHeader::new(RichText::new(tr("Advanced", "Nâng cao")).color(pal::MUTED))
+            let adv = egui::CollapsingHeader::new(RichText::new(tr("Advanced", "Nâng cao")).color(pal::MUTED))
                 .id_salt("settings_advanced")
                 .show(ui, |ui| {
-                    let tray = platform::is_mutex_held(platform::MUTEX_TRAY);
                     w::info_grid(
                         ui,
                         "settings_adv",
@@ -619,7 +699,7 @@ impl GearLiteApp {
                             (tr("Memory used by this window", "Bộ nhớ cửa sổ này đang dùng"), format!("{:.1} MB", self.ram_mb)),
                             (
                                 tr("Tray icon", "Biểu tượng khay"),
-                                if tray { tr("Running", "Đang chạy") } else { tr("Not running", "Không chạy") }.into(),
+                                if self.tray_running { tr("Running", "Đang chạy") } else { tr("Not running", "Không chạy") }.into(),
                             ),
                         ],
                     );
@@ -630,22 +710,30 @@ impl GearLiteApp {
                             self.ram_mb = platform::current_ram_mb();
                             self.fb.ok(tr("Memory freed: {n} MB in use.", "Đã giải phóng: còn dùng {n} MB.").replace("{n}", &format!("{:.1}", self.ram_mb)));
                         }
-                        if ui
-                            .button(tr("Hide to tray now", "Ẩn xuống khay ngay"))
-                            .on_hover_text(tr(
-                                "Closes this window to free its memory; the tray icon keeps running.",
-                                "Đóng cửa sổ này để giải phóng bộ nhớ; biểu tượng khay vẫn chạy.",
-                            ))
-                            .clicked()
-                            && !self.demo
-                        {
-                            self.hide_to_tray = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        ui.add_enabled_ui(!self.demo, |ui| {
+                            if ui
+                                .button(tr("Hide to tray now", "Ẩn xuống khay ngay"))
+                                .on_hover_text(tr(
+                                    "Closes this window to free its memory; the tray icon keeps running.",
+                                    "Đóng cửa sổ này để giải phóng bộ nhớ; biểu tượng khay vẫn chạy.",
+                                ))
+                                .clicked()
+                            {
+                                self.hide_to_tray = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
                     });
                 });
+            let adv_open = adv.body_returned.is_some();
+            if adv_open && !self.settings_adv_open {
+                self.ram_mb = platform::current_ram_mb();
+                self.tray_running = !self.demo && platform::is_mutex_held(platform::MUTEX_TRAY);
+                self.last_ram_check = Instant::now();
+            }
+            self.settings_adv_open = adv_open;
             ui.add_space(16.0);
-            ui.label(w::small_muted(format!("GearLite {}", env!("CARGO_PKG_VERSION"))));
+            ui.label(w::small_muted(concat!("GearLite ", env!("CARGO_PKG_VERSION"))));
         });
     }
 
@@ -682,7 +770,7 @@ impl eframe::App for GearLiteApp {
 
         let hint = self.page_hint();
         egui::TopBottomPanel::bottom("notice")
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(egui::Frame::new().fill(pal::SIDEBAR).inner_margin(Margin::symmetric(18, 7)))
             .show(ctx, |ui| w::notice_bar(ui, &mut self.fb, hint));
 
@@ -726,18 +814,32 @@ impl eframe::App for GearLiteApp {
         }
 
         // Wake up again only when something can change on its own.
-        let mut next = Duration::from_secs(30);
+        let mut next: Option<Duration> = None;
+        let mut schedule = |d: Duration| {
+            next = Some(match next {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
         if let Some(t) = self.fb.expires_in() {
-            next = next.min(t + Duration::from_millis(50));
+            schedule(t + Duration::from_millis(50));
         }
         let mouse_asleep = self.mouse.state.connected && !self.mouse.state.online;
-        if self.page == Page::Settings || (mouse_asleep && self.page == Page::Mouse) {
-            next = next.min(Duration::from_secs(3));
+        if (self.page == Page::Settings && self.settings_adv_open)
+            || (mouse_asleep && self.page == Page::Mouse && !self.demo)
+        {
+            schedule(if self.wake_poll_backoff && mouse_asleep {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(3)
+            });
         }
         if self.mouse.state.connected && self.mouse.state.online && !self.demo {
-            next = next.min(BATTERY_POLL);
+            schedule(BATTERY_POLL);
         }
-        ctx.request_repaint_after(next);
+        if let Some(d) = next {
+            ctx.request_repaint_after(d);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

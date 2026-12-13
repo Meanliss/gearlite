@@ -174,21 +174,21 @@ pub const KEY_DEFS: &[KeyDef] = &[
     KeyDef { code: 0x7C01, short: "DEBUG", name: "QK_DEBUG", cat: KeyCategory::QmkSpecial },
     KeyDef { code: 0x7C02, short: "EECLR", name: "EE_CLR (Clear EEPROM)", cat: KeyCategory::QmkSpecial },
     KeyDef { code: 0x7C03, short: "REBOOT", name: "QK_REBOOT", cat: KeyCategory::QmkSpecial },
-    KeyDef { code: 0x7C58, short: "CW_TOG", name: "Caps Word Toggle", cat: KeyCategory::QmkSpecial },
-    KeyDef { code: 0x700A, short: "NKRO", name: "Magic Toggle NKRO", cat: KeyCategory::QmkSpecial },
+    KeyDef { code: 0x7C73, short: "CW_TOG", name: "Caps Word Toggle", cat: KeyCategory::QmkSpecial },
+    KeyDef { code: 0x7013, short: "NKRO", name: "Magic Toggle NKRO", cat: KeyCategory::QmkSpecial },
 
-    // RGBLight (QMK v12 keycodes 0x7800..0x780F)
-    KeyDef { code: 0x7800, short: "RGBTog", name: "UG_TOGG (RGB Toggle)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7801, short: "RGBMod", name: "UG_NEXT (RGB Mode +)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7802, short: "RGBRmd", name: "UG_PREV (RGB Mode -)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7803, short: "Hue+", name: "UG_HUEU (Hue +)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7804, short: "Hue-", name: "UG_HUED (Hue -)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7805, short: "Sat+", name: "UG_SATU (Saturation +)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7806, short: "Sat-", name: "UG_SATD (Saturation -)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7807, short: "Val+", name: "UG_VALU (Brightness +)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7808, short: "Val-", name: "UG_VALD (Brightness -)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x7809, short: "Spd+", name: "UG_SPDU (Speed +)", cat: KeyCategory::RgbLight },
-    KeyDef { code: 0x780A, short: "Spd-", name: "UG_SPDD (Speed -)", cat: KeyCategory::RgbLight },
+    // RGBLight / Underglow (QMK v12 keycodes 0x7820..0x782A)
+    KeyDef { code: 0x7820, short: "RGBTog", name: "UG_TOGG (RGB Toggle)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7821, short: "RGBMod", name: "UG_NEXT (RGB Mode +)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7822, short: "RGBRmd", name: "UG_PREV (RGB Mode -)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7823, short: "Hue+", name: "UG_HUEU (Hue +)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7824, short: "Hue-", name: "UG_HUED (Hue -)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7825, short: "Sat+", name: "UG_SATU (Saturation +)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7826, short: "Sat-", name: "UG_SATD (Saturation -)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7827, short: "Val+", name: "UG_VALU (Brightness +)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7828, short: "Val-", name: "UG_VALD (Brightness -)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x7829, short: "Spd+", name: "UG_SPDU (Speed +)", cat: KeyCategory::RgbLight },
+    KeyDef { code: 0x782A, short: "Spd-", name: "UG_SPDD (Speed -)", cat: KeyCategory::RgbLight },
 
     // VIA Macros (v12: QK_MACRO_0 = 0x7700..0x770F)
     KeyDef { code: 0x7700, short: "M0", name: "VIA Macro 0", cat: KeyCategory::Macros },
@@ -209,20 +209,21 @@ pub const KEY_DEFS: &[KeyDef] = &[
     KeyDef { code: 0x770F, short: "M15", name: "VIA Macro 15", cat: KeyCategory::Macros },
 ];
 
-pub fn short_label(kc: u16) -> String {
+pub fn short_label(kc: u16) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     if let Some(def) = KEY_DEFS.iter().find(|k| k.code == kc) {
-        return def.short.to_string();
+        return Cow::Borrowed(def.short);
     }
     // QMK Layer-Tap LT(layer, kc): 0x4000..0x4FFF
     if (0x4000..=0x4FFF).contains(&kc) {
         let layer = (kc >> 8) & 0x0F;
         let basic = kc & 0xFF;
-        return format!("LT{layer}\n{}", short_label(basic));
+        return Cow::Owned(format!("LT{layer}\n{}", short_label(basic)));
     }
     // QMK Mod-Tap MT(mod, kc): 0x2000..0x3FFF
     if (0x2000..=0x3FFF).contains(&kc) {
         let basic = kc & 0xFF;
-        return format!("MT\n{}", short_label(basic));
+        return Cow::Owned(format!("MT\n{}", short_label(basic)));
     }
     // QMK Modded keycode: 0x0100..0x1FFF
     if (0x0100..=0x1FFF).contains(&kc) {
@@ -233,17 +234,17 @@ pub fn short_label(kc: u16) -> String {
         if mods & 0x02 != 0 { p.push('S'); }
         if mods & 0x04 != 0 { p.push('A'); }
         if mods & 0x08 != 0 { p.push('G'); }
-        return format!("{p}+{}", short_label(basic));
+        return Cow::Owned(format!("{p}+{}", short_label(basic)));
     }
     // MO / TG / TO / DF fallback for older VIA v9/v11
     if (0x5220..=0x523F).contains(&kc) {
-        return format!("MO({})", kc - 0x5220);
+        return Cow::Owned(format!("MO({})", kc - 0x5220));
     }
     if (0x5260..=0x527F).contains(&kc) {
-        return format!("TG({})", kc - 0x5260);
+        return Cow::Owned(format!("TG({})", kc - 0x5260));
     }
     if (0x7700..=0x771F).contains(&kc) {
-        return format!("M{}", kc - 0x7700);
+        return Cow::Owned(format!("M{}", kc - 0x7700));
     }
-    format!("0x{kc:04X}")
+    Cow::Owned(format!("0x{kc:04X}"))
 }

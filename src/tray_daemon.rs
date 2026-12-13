@@ -1,10 +1,10 @@
 //! Pure-Rust Win32 System Tray Daemon (`GearLite.exe --tray`).
-//! Uses native Shell_NotifyIconW (with proper Windows 11 cbSize!) + TrackPopupMenu.
-//! Never loads OpenGL/eframe -> stays around ~4-8 MB RAM in the background!
+//! Uses native Shell_NotifyIconW + TrackPopupMenu + GetMessageW/SetTimer (zero busy polling).
+//! Never loads OpenGL/eframe -> stays around ~2-4 MB private RAM in the background!
 
+use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -18,13 +18,15 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, LoadIconW,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_CLOSE, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_USER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO,
+    IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WM_CLOSE, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
+use crate::mouse::battery::BatteryEstimator;
 use crate::mouse::VgnMouseDriver;
 use crate::platform;
 use crate::win_hid::HidApi;
@@ -34,6 +36,13 @@ const ICON_RGBA_32: &[u8] = include_bytes!("../assets/icon32.rgba");
 const WM_TRAY_CALLBACK: u32 = WM_USER + 100;
 const TRAY_UID: u32 = 1;
 
+const TIMER_POLL: usize = 1;
+const TIMER_RETRY_ADD: usize = 2;
+const TIMER_INITIAL_POLL: usize = 3;
+
+const POLL_INTERVAL_MS: u32 = 30_000;
+const RETRY_ADD_MS: u32 = 3_000;
+
 const CMD_OPEN: usize = 1001;
 const CMD_DPI_1: usize = 1011;
 const CMD_DPI_2: usize = 1012;
@@ -41,9 +50,20 @@ const CMD_DPI_3: usize = 1013;
 const CMD_DPI_4: usize = 1014;
 const CMD_QUIT: usize = 1099;
 
-static SHOULD_POLL_NOW: AtomicBool = AtomicBool::new(false);
 /// Menu and tooltip language (set once from `--lang`).
 static VIETNAMESE: AtomicBool = AtomicBool::new(false);
+static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+struct TrayState {
+    nid: NOTIFYICONDATAW,
+    tray_added: bool,
+    // Battery smoothing must outlive each short-lived driver, or the shown % never moves.
+    battery_model: BatteryEstimator,
+}
+
+thread_local! {
+    static TRAY_STATE: RefCell<Option<TrayState>> = const { RefCell::new(None) };
+}
 
 fn t(en: &'static str, vi: &'static str) -> &'static str {
     if VIETNAMESE.load(Ordering::Relaxed) { vi } else { en }
@@ -57,6 +77,9 @@ pub fn run_tray_daemon(vietnamese: bool) {
     };
 
     unsafe {
+        let taskbar_msg = RegisterWindowMessageW(platform::to_wide("TaskbarCreated").as_ptr());
+        MSG_TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
+
         let hinst = GetModuleHandleW(ptr::null());
         let class_name = platform::to_wide(platform::TRAY_WINDOW_CLASS);
         let wc = WNDCLASSW {
@@ -101,75 +124,106 @@ pub fn run_tray_daemon(vietnamese: bool) {
         nid.hIcon = hicon;
         write_tip(&mut nid, t("GearLite - click to open", "GearLite - bấm để mở"));
 
-        let mut tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        let tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        TRAY_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(TrayState {
+                nid,
+                tray_added,
+                battery_model: BatteryEstimator::default(),
+            });
+        });
 
-        // Trim working set right away so idle tray stays tiny (~4-8 MB)
+        // One-shot initial poll after 2 s, then steady 30 s timer (zero busy-wait wakeups).
+        SetTimer(hwnd, TIMER_INITIAL_POLL, 2_000, None);
+        SetTimer(hwnd, TIMER_POLL, POLL_INTERVAL_MS, None);
+        if !tray_added {
+            SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, None);
+        }
+
+        // Trim working set right away so idle tray stays tiny (~2-4 MB)
         platform::trim_memory();
 
-        let mut last_poll = Instant::now()
-            .checked_sub(Duration::from_secs(28))
-            .unwrap_or_else(Instant::now);
-        let mut last_retry = Instant::now();
-        // Battery smoothing must outlive each short-lived driver, or the shown % never moves.
-        let mut battery_model = crate::mouse::battery::BatteryEstimator::default();
-        let mut running = true;
-
-        while running {
-            let mut msg: MSG = std::mem::zeroed();
-            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_QUIT {
-                    running = false;
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if !running {
-                break;
-            }
-
-            if !tray_added && last_retry.elapsed() >= Duration::from_secs(3) {
-                last_retry = Instant::now();
-                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-            }
-
-            let force = SHOULD_POLL_NOW.swap(false, Ordering::Relaxed);
-            if force || last_poll.elapsed() >= Duration::from_secs(30) {
-                last_poll = Instant::now();
-                if !platform::is_mutex_held(platform::MUTEX_GUI) {
-                    if let Ok(api) = HidApi::new() {
-                        let mut m = VgnMouseDriver::new();
-                        m.battery_model = std::mem::take(&mut battery_model);
-                        let tip = if let Ok(true) = m.connect(&api) {
-                            format_mouse_tooltip(&m)
-                        } else {
-                            t("GearLite - click to open", "GearLite - bấm để mở").into()
-                        };
-                        battery_model = std::mem::take(&mut m.battery_model);
-                        write_tip(&mut nid, &tip);
-                        if tray_added {
-                            nid.uFlags = NIF_TIP;
-                            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
-                                tray_added = false;
-                            }
-                        }
-                    }
-                    platform::trim_memory();
-                }
-            }
-
-            std::thread::sleep(Duration::from_millis(60));
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
-        if tray_added {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
+        KillTimer(hwnd, TIMER_POLL);
+        KillTimer(hwnd, TIMER_RETRY_ADD);
+        KillTimer(hwnd, TIMER_INITIAL_POLL);
+
+        TRAY_STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().take() {
+                if st.tray_added {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+                }
+            }
+        });
         if owns_icon {
             DestroyIcon(hicon);
         }
         DestroyWindow(hwnd);
     }
+}
+
+unsafe fn try_add_tray(hwnd: HWND) {
+    TRAY_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else { return };
+        st.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &st.nid) } != 0 {
+            st.tray_added = true;
+            unsafe { KillTimer(hwnd, TIMER_RETRY_ADD) };
+        }
+    });
+}
+
+unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
+    TRAY_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else { return };
+        write_tip(&mut st.nid, tip);
+        if st.tray_added {
+            st.nid.uFlags = NIF_TIP;
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &st.nid) } == 0 {
+                st.tray_added = false;
+                unsafe { SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, None) };
+            }
+        }
+    });
+}
+
+unsafe fn poll_mouse_for_tray(hwnd: HWND) {
+    if platform::is_mutex_held(platform::MUTEX_GUI) {
+        return;
+    }
+    let Ok(api) = HidApi::new() else { return };
+    let mut battery_model = TRAY_STATE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|st| std::mem::take(&mut st.battery_model))
+            .unwrap_or_default()
+    });
+
+    let mut m = VgnMouseDriver::new();
+    m.battery_model = battery_model;
+    let tip = match m.connect_for_tray(&api) {
+        Ok(true) => format_mouse_tooltip(&m),
+        _ => {
+            m.battery_model.reset();
+            t("GearLite - click to open", "GearLite - bấm để mở").into()
+        }
+    };
+    battery_model = std::mem::take(&mut m.battery_model);
+
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.battery_model = battery_model;
+        }
+    });
+    unsafe { update_tooltip(hwnd, &tip) };
+    platform::trim_memory();
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -178,9 +232,33 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Sent by the GUI when the user chose "Quit completely".
+    // Sent by the GUI when the user chose "Quit completely" or restarted tray for language change.
     if msg == WM_CLOSE {
         unsafe { PostQuitMessage(0) };
+        return 0;
+    }
+    let taskbar_created = MSG_TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        unsafe {
+            try_add_tray(hwnd);
+            SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, None);
+        }
+        return 0;
+    }
+    if msg == WM_TIMER {
+        match wparam {
+            TIMER_INITIAL_POLL => unsafe {
+                KillTimer(hwnd, TIMER_INITIAL_POLL);
+                poll_mouse_for_tray(hwnd);
+            },
+            TIMER_POLL => unsafe {
+                poll_mouse_for_tray(hwnd);
+            },
+            TIMER_RETRY_ADD => unsafe {
+                try_add_tray(hwnd);
+            },
+            _ => {}
+        }
         return 0;
     }
     if msg == WM_TRAY_CALLBACK {
@@ -231,31 +309,58 @@ unsafe fn show_context_menu(hwnd: HWND) {
             hwnd,
             ptr::null(),
         ) as usize;
+        // Required per MSDN (KB135788) so subsequent tray menu activations work reliably.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
 
         match cmd {
             CMD_OPEN => open_or_focus_gui(),
-            CMD_DPI_1 => switch_dpi_stage(0),
-            CMD_DPI_2 => switch_dpi_stage(1),
-            CMD_DPI_3 => switch_dpi_stage(2),
-            CMD_DPI_4 => switch_dpi_stage(3),
+            CMD_DPI_1 => switch_dpi_stage(hwnd, 0),
+            CMD_DPI_2 => switch_dpi_stage(hwnd, 1),
+            CMD_DPI_3 => switch_dpi_stage(hwnd, 2),
+            CMD_DPI_4 => switch_dpi_stage(hwnd, 3),
             CMD_QUIT => PostQuitMessage(0),
             _ => {}
         }
     }
 }
 
-fn switch_dpi_stage(stage: u8) {
-    if !platform::is_mutex_held(platform::MUTEX_GUI) {
-        if let Ok(api) = HidApi::new() {
-            let mut m = VgnMouseDriver::new();
-            if let Ok(true) = m.connect(&api) {
+unsafe fn switch_dpi_stage(hwnd: HWND, stage: u8) {
+    if platform::is_mutex_held(platform::MUTEX_GUI) {
+        return;
+    }
+    if let Ok(api) = HidApi::new() {
+        let mut battery_model = TRAY_STATE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(|st| std::mem::take(&mut st.battery_model))
+                .unwrap_or_default()
+        });
+        let mut m = VgnMouseDriver::new();
+        m.battery_model = battery_model;
+        if let Ok(true) = m.connect_for_tray(&api) {
+            if m.state.online {
                 let _ = m.set_current_dpi_stage(stage);
             }
+            let tip = format_mouse_tooltip(&m);
+            battery_model = std::mem::take(&mut m.battery_model);
+            TRAY_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.battery_model = battery_model;
+                }
+            });
+            unsafe { update_tooltip(hwnd, &tip) };
+        } else {
+            m.battery_model.reset();
+            battery_model = std::mem::take(&mut m.battery_model);
+            TRAY_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.battery_model = battery_model;
+                }
+            });
         }
-        SHOULD_POLL_NOW.store(true, Ordering::Relaxed);
-        platform::trim_memory();
     }
+    platform::trim_memory();
 }
 
 fn open_or_focus_gui() {
@@ -266,10 +371,20 @@ fn open_or_focus_gui() {
     }
 }
 
+/// Write a NUL-terminated UTF-16 tooltip without splitting a surrogate pair.
 fn write_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
     nid.szTip.fill(0);
-    for (i, u) in text.encode_utf16().take(127).enumerate() {
-        nid.szTip[i] = u;
+    let mut i = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() > 127 {
+            break;
+        }
+        for &u in encoded.iter() {
+            nid.szTip[i] = u;
+            i += 1;
+        }
     }
 }
 
@@ -282,7 +397,7 @@ fn format_mouse_tooltip(m: &VgnMouseDriver) -> String {
             (false, 0..=15) => t(" (low)", " (yếu)"),
             _ => "",
         };
-        let cur_dpi = s.dpis[s.current_dpi_stage as usize].x;
+        let cur_dpi = s.dpis[(s.current_dpi_stage as usize).min(7)].x;
         format!(
             "{}\n{} {}%{} · {} DPI · {} Hz",
             s.product_name,
@@ -333,7 +448,9 @@ unsafe fn create_hicon_from_rgba32(rgba: &[u8]) -> HICON {
         dst[i + 3] = rgba[i + 3]; // A
     }
 
-    let hbm_mask = unsafe { CreateBitmap(w, h, 1, 1, ptr::null()) };
+    // Zero-initialized 32x32 monochrome AND mask (alpha channel controls transparency).
+    let mask_bits = [0u8; 128];
+    let hbm_mask = unsafe { CreateBitmap(w, h, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void) };
     let ii = ICONINFO {
         fIcon: 1,
         xHotspot: 0,

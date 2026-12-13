@@ -8,7 +8,7 @@
 //! - Every action that touches a device reports back in the notice bar at the bottom.
 //! - Destructive actions always go through a confirmation dialog.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextWrapping};
@@ -44,7 +44,8 @@ pub mod pal {
 // ---------------------------------------------------------------------------------------
 
 pub fn strong_family() -> FontFamily {
-    FontFamily::Name("strong".into())
+    static STRONG: OnceLock<FontFamily> = OnceLock::new();
+    STRONG.get_or_init(|| FontFamily::Name("strong".into())).clone()
 }
 
 /// Use Windows' Segoe UI: it reads better than egui's thin built-in font and, unlike it,
@@ -59,6 +60,11 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Ok(bytes) = std::fs::read(dir.join("segoeui.ttf")) {
         fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for list in fonts.families.values_mut() {
+            list.retain(|name| name != "Ubuntu-Light");
+        }
+        fonts.font_data.remove("Ubuntu-Light");
+        proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         proportional.insert(0, "segoe".into());
     }
     let mut strong = proportional.clone();
@@ -188,6 +194,7 @@ pub fn tab_bar_with<T: PartialEq + Copy>(
     right: impl FnOnce(&mut Ui),
 ) {
     let mut active_rect = None;
+    let mut hovered_rect = None;
     let row = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
@@ -205,16 +212,22 @@ pub fn tab_bar_with<T: PartialEq + Copy>(
                 }
                 if selected {
                     active_rect = Some(r.rect);
-                } else if r.hovered() {
-                    ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 3.0, Stroke::new(2.0_f32, pal::BORDER));
+                } else if r.hovered() || r.has_focus() {
+                    hovered_rect = Some(r.rect);
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), right);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                right(ui);
+            });
         })
         .response;
     let base_y = row.rect.bottom() + 4.0;
     ui.painter()
         .hline(ui.max_rect().x_range(), base_y, Stroke::new(1.0_f32, pal::BORDER));
+    if let Some(r) = hovered_rect {
+        ui.painter().hline(r.x_range(), base_y - 0.5, Stroke::new(2.0_f32, pal::BORDER));
+    }
     if let Some(r) = active_rect {
         ui.painter().hline(r.x_range(), base_y - 1.0, Stroke::new(3.0_f32, pal::ACCENT));
     }
@@ -249,23 +262,26 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// Width of the name column in setting rows, so controls line up down the page.
-const LABEL_W: f32 = 230.0;
+const LABEL_W: f32 = 200.0;
 
 /// One setting on one line: short name (with an optional "?" explanation), then the control.
 /// Rows inside the same card are separated with `row_gap`.
 pub fn setting_row(ui: &mut Ui, title: &str, info: Option<&str>, control: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(32.0);
-        let w = LABEL_W.min(ui.available_width() * 0.45);
-        ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+        let w = LABEL_W.min(ui.available_width() * 0.40);
+        ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
             ui.set_width(w);
+            ui.set_min_height(32.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new(title).color(pal::TEXT));
             if let Some(i) = info {
                 info_icon(ui, i);
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        let avail = ui.available_width();
+        ui.spacing_mut().slider_width = (avail - 95.0).clamp(110.0, 230.0);
         control(ui);
     });
 }
@@ -292,10 +308,12 @@ pub fn chip(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(11))
         .inner_margin(Margin { left: 8, right: 10, top: 2, bottom: 2 })
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.5, color);
-            ui.label(RichText::new(text).size(12.5).color(pal::TEXT));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, color);
+                ui.label(RichText::new(text).size(12.5).color(pal::TEXT));
+            });
         });
 }
 
@@ -331,8 +349,8 @@ pub fn device_header(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(RichText::new(title).heading());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 for (c, t) in chips {
                     chip(ui, *c, t);
                 }
@@ -362,6 +380,7 @@ pub fn dialog(
     mut add: impl FnMut(&mut Ui, DialogPart),
 ) -> bool {
     let mut close = false;
+    let width = width.min((ctx.screen_rect().width() - 64.0).max(300.0));
     let body_h = (ctx.screen_rect().height() - 230.0).max(160.0);
     let frame = egui::Frame::popup(&ctx.style())
         .inner_margin(Margin::same(20))
@@ -500,18 +519,21 @@ pub fn segmented<T: PartialEq + Copy, S: AsRef<str>>(
     options: &[(T, S)],
 ) -> Option<T> {
     let mut picked = None;
+    let compact = !options.is_empty() && options.iter().all(|(_, l)| l.as_ref().chars().count() <= 2);
+    let min_w = if compact { 34.0 } else { 52.0 };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let rtl = ui.layout().prefer_right_to_left();
-        let ordered: Vec<&(T, S)> = if rtl { options.iter().rev().collect() } else { options.iter().collect() };
-        for (value, label) in ordered {
+        let len = options.len();
+        for idx in 0..len {
+            let (value, label) = &options[if rtl { len - 1 - idx } else { idx }];
             let selected = current == Some(*value);
             let btn = egui::Button::new(
                 RichText::new(label.as_ref()).color(if selected { Color32::WHITE } else { pal::TEXT }),
             )
             .fill(if selected { pal::ACCENT } else { pal::CONTROL })
             .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0_f32, pal::BORDER) })
-            .min_size(vec2(52.0, 30.0));
+            .min_size(vec2(min_w, 30.0));
             if ui.add(btn).clicked() && !selected {
                 picked = Some(*value);
             }
@@ -539,6 +561,14 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         };
         let fill = if response.hovered() { fill.gamma_multiply(1.15) } else { fill };
         ui.painter().rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(14),
+                Stroke::new(1.5_f32, pal::ACCENT),
+                StrokeKind::Outside,
+            );
+        }
         let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
         let knob = if state { Color32::WHITE } else { pal::MUTED };
         ui.painter().circle_filled(pos2(x, rect.center().y), radius - 5.0, knob);
@@ -576,13 +606,30 @@ pub fn list_item(ui: &mut Ui, it: ListItem<'_>) -> Response {
             Color32::TRANSPARENT
         };
         p.rect_filled(rect, CornerRadius::same(6), bg);
+        if resp.has_focus() {
+            p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
+        }
         if it.selected {
             let bar = Rect::from_min_size(rect.min + vec2(0.0, 9.0), vec2(3.0, h - 18.0));
             p.rect_filled(bar, CornerRadius::same(2), pal::ACCENT);
         }
 
-        let title_top = if it.subtitle.is_some() { rect.top() + 7.0 } else { rect.center().y - 10.0 };
         let mut x = rect.left() + 14.0;
+        let title_color = if it.selected { Color32::WHITE } else { pal::TEXT };
+        let mut right = rect.right() - 12.0;
+        let badge_g = it.badge.map(|b| {
+            let color = it.badge_color.unwrap_or(pal::MUTED);
+            let g = one_line(ui, b, FontId::proportional(12.5), color, 90.0);
+            right -= g.size().x + 8.0;
+            (g, color)
+        });
+        let icon_shift = if it.icon.is_some() { 32.0 } else if it.dot.is_some() { 16.0 } else { 0.0 };
+        let title_g = one_line(ui, it.title, FontId::new(14.5, strong_family()), title_color, right - (x + icon_shift));
+        let title_top = if it.subtitle.is_some() {
+            rect.top() + 7.0
+        } else {
+            rect.center().y - title_g.size().y * 0.5
+        };
         if let Some(icon) = it.icon {
             let center = pos2(x + 11.0, rect.center().y);
             let color = if it.selected { Color32::WHITE } else { pal::MUTED };
@@ -595,22 +642,14 @@ pub fn list_item(ui: &mut Ui, it: ListItem<'_>) -> Response {
             }
             x += 32.0;
         } else if let Some(c) = it.dot {
-            p.circle_filled(pos2(x + 4.0, title_top + 10.5), 4.0, c);
+            p.circle_filled(pos2(x + 4.0, title_top + title_g.size().y * 0.5), 4.0, c);
             x += 16.0;
         }
-
-        let mut right = rect.right() - 12.0;
-        if let Some(b) = it.badge {
-            let color = it.badge_color.unwrap_or(pal::MUTED);
-            let g = one_line(ui, b, FontId::proportional(12.5), color, 90.0);
-            right -= g.size().x;
-            p.galley(pos2(right, title_top + 2.0), g, color);
-            right -= 8.0;
+        if let Some((g, color)) = badge_g {
+            let bx = rect.right() - 12.0 - g.size().x;
+            p.galley(pos2(bx, title_top + 2.0), g, color);
         }
-
-        let title_color = if it.selected { Color32::WHITE } else { pal::TEXT };
-        let g = one_line(ui, it.title, FontId::new(14.5, strong_family()), title_color, right - x);
-        p.galley(pos2(x, title_top), g, title_color);
+        p.galley(pos2(x, title_top), title_g, title_color);
         if let Some(sub) = it.subtitle {
             let g = one_line(ui, sub, FontId::proportional(12.5), pal::MUTED, rect.right() - 12.0 - x);
             p.galley(pos2(x, title_top + 21.0), g, pal::MUTED);
@@ -630,8 +669,12 @@ pub fn confirm_dialog(
     destructive: bool,
 ) -> Option<bool> {
     let mut result = None;
-    let modal = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
-        ui.set_width(440.0);
+    let width = 440.0_f32.min((ctx.screen_rect().width() - 64.0).max(300.0));
+    let frame = egui::Frame::popup(&ctx.style())
+        .inner_margin(Margin::same(20))
+        .corner_radius(CornerRadius::same(12));
+    let modal = egui::Modal::new(egui::Id::new(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(width);
         ui.label(strong(title, 17.0));
         ui.add_space(6.0);
         ui.label(RichText::new(body).color(pal::TEXT));
@@ -640,6 +683,7 @@ pub fn confirm_dialog(
             let btn = if destructive {
                 egui::Button::new(RichText::new(confirm_label).color(Color32::WHITE))
                     .fill(pal::DANGER.gamma_multiply(0.85))
+                    .stroke(Stroke::NONE)
                     .min_size(vec2(0.0, 32.0))
             } else {
                 primary_button(confirm_label)
@@ -760,22 +804,30 @@ pub fn notice_bar(ui: &mut Ui, fb: &mut Feedback, idle_hint: &str) {
                     NoticeKind::Warn => pal::WARN,
                     NoticeKind::Error => pal::DANGER,
                 };
+                let show_dismiss = matches!(n.kind, NoticeKind::Warn | NoticeKind::Error);
+                let reserve_right = (if show_dismiss { 68.0 } else { 0.0 })
+                    + (if n.detail.is_some() { 76.0 } else { 0.0 });
                 dot(ui, color);
-                ui.label(RichText::new(&n.text).color(pal::TEXT));
-                if let Some(d) = &n.detail {
-                    ui.label(small_muted(tr("(details)", "(chi tiết)")).underline())
-                        .on_hover_text(d);
+                let max_text_w = (ui.available_width() - reserve_right).max(80.0);
+                let g = one_line(ui, &n.text, FontId::proportional(14.0), pal::TEXT, max_text_w);
+                let truncated = g.elided;
+                let resp = ui.label(g);
+                if truncated {
+                    resp.on_hover_text(&n.text);
                 }
-                if matches!(n.kind, NoticeKind::Warn | NoticeKind::Error) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(tr("Dismiss", "Đóng")).clicked() {
-                            dismiss = true;
-                        }
-                    });
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if show_dismiss && ui.small_button(tr("Dismiss", "Đóng")).clicked() {
+                        dismiss = true;
+                    }
+                    if let Some(d) = &n.detail {
+                        ui.label(small_muted(tr("(details)", "(chi tiết)")).underline())
+                            .on_hover_text(d);
+                    }
+                });
             }
             None => {
-                ui.label(small_muted(idle_hint));
+                let g = one_line(ui, idle_hint, FontId::proportional(12.5), pal::MUTED, ui.available_width());
+                ui.label(g);
             }
         }
     });
@@ -792,6 +844,8 @@ pub fn swatch(ui: &mut Ui, color: Color32, selected: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(SWATCH, Sense::click());
     let stroke = if selected {
         Stroke::new(2.0_f32, Color32::WHITE)
+    } else if resp.has_focus() {
+        Stroke::new(1.5_f32, pal::ACCENT)
     } else if resp.hovered() {
         Stroke::new(1.5_f32, pal::MUTED)
     } else {

@@ -96,6 +96,7 @@ impl MouseUiState {
         self.shortcut_applied = [None; 6];
         self.draft = None;
         self.confirm = None;
+        self.show_device = false;
     }
 
     #[cfg(debug_assertions)]
@@ -129,7 +130,15 @@ fn button_name(i: usize) -> &'static str {
     tr(BUTTONS[i].0, BUTTONS[i].1)
 }
 
-const RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+const RATES: &[(u32, &str)] = &[
+    (125, "125 Hz"),
+    (250, "250 Hz"),
+    (500, "500 Hz"),
+    (1000, "1000 Hz"),
+    (2000, "2000 Hz"),
+    (4000, "4000 Hz"),
+    (8000, "8000 Hz"),
+];
 const DPI_PRESETS: [u32; 6] = [400, 800, 1200, 1600, 3200, 6400];
 
 const SLEEP_OPTIONS: &[(u8, &str, &str)] = &[
@@ -321,8 +330,18 @@ pub fn show(
         );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.spinner();
+            w::dot(ui, pal::WARN);
             ui.label(w::muted(tr("Waiting for the mouse…", "Đang chờ chuột…")));
+            ui.add_space(8.0);
+            if ui.button(tr("Check now", "Kiểm tra ngay")).clicked() {
+                let r = d.refresh_all();
+                s.on_reload(&d.state);
+                if d.state.online {
+                    fb.ok(tr("The mouse woke up and is connected.", "Chuột đã thức và được kết nối."));
+                } else if let Err(e) = r {
+                    fb.device_error(e);
+                }
+            }
         });
         device_dialog(ui.ctx(), d, s);
         handle_confirm(ui.ctx(), d, s, fb);
@@ -390,11 +409,11 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for idx in 0..count {
-                    let shown = match s.dpi_edit {
-                        Some((i, x, _)) if i == idx => x,
-                        _ => st.dpis[idx].x,
+                    let (shown_x, shown_y) = match s.dpi_edit {
+                        Some((i, x, y)) if i == idx => (x, y),
+                        _ => (st.dpis[idx].x, st.dpis[idx].y),
                     };
-                    if dpi_card(ui, idx, shown, st.dpis[idx].color, idx == active).clicked() && idx != active {
+                    if dpi_card(ui, idx, (shown_x, shown_y), st.dpis[idx].color, idx == active).clicked() && idx != active {
                         let dpi = st.dpis[idx].x;
                         fb.report(d.set_current_dpi_stage(idx as u8), || {
                             tr("Now using level {n} ({v} DPI).", "Đang dùng mức {n} ({v} DPI).")
@@ -410,6 +429,7 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
                 }
                 if count > 1 && small_card(ui, "−", tr("Remove the last level", "Bớt mức cuối")).clicked() {
                     let new_count = count - 1;
+                    s.dpi_edit = None;
                     let mut r = Ok(());
                     if active >= new_count {
                         r = d.set_current_dpi_stage(new_count as u8 - 1);
@@ -429,34 +449,38 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
                 dpi_editor(ui, d, s, active, (st.dpis[active].x, st.dpis[active].y), max, fb);
             });
             w::setting_row(ui, tr("Quick pick", "Chọn nhanh"), None, |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for v in DPI_PRESETS.into_iter().filter(|&v| v <= max) {
-                    let on = st.dpis[active].x == v && st.dpis[active].y == v;
-                    if w::choice_chip(ui, on, v.to_string()).clicked() && !on {
-                        s.dpi_edit = None;
-                        fb.report(d.set_dpi_xy(active, v, v), || {
-                            tr("Level {n} set to {v} DPI.", "Đã đặt mức {n} = {v} DPI.")
-                                .replace("{n}", &(active + 1).to_string())
-                                .replace("{v}", &v.to_string())
-                        });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for v in DPI_PRESETS.into_iter().filter(|&v| v <= max) {
+                        let on = st.dpis[active].x == v && st.dpis[active].y == v;
+                        if w::choice_chip(ui, on, v.to_string()).clicked() && !on {
+                            s.dpi_edit = None;
+                            fb.report(d.set_dpi_xy(active, v, v), || {
+                                tr("Level {n} set to {v} DPI.", "Đã đặt mức {n} = {v} DPI.")
+                                    .replace("{n}", &(active + 1).to_string())
+                                    .replace("{v}", &v.to_string())
+                            });
+                        }
                     }
-                }
+                });
             });
             w::setting_row(
                 ui,
                 tr("Light color", "Màu đèn báo"),
                 Some(tr("The color the mouse's DPI light shows for this level.", "Màu đèn DPI trên chuột khi ở mức này.")),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for c in DPI_COLORS {
-                        let sel = c == st.dpis[active].color;
-                        if w::swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), sel).clicked() && !sel {
-                            fb.report(d.set_dpi_color(active, c), || {
-                                tr("Changed the light color of level {n}.", "Đã đổi màu đèn của mức {n}.")
-                                    .replace("{n}", &(active + 1).to_string())
-                            });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for c in DPI_COLORS {
+                            let sel = c == st.dpis[active].color;
+                            if w::swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), sel).clicked() && !sel {
+                                fb.report(d.set_dpi_color(active, c), || {
+                                    tr("Changed the light color of level {n}.", "Đã đổi màu đèn của mức {n}.")
+                                        .replace("{n}", &(active + 1).to_string())
+                                });
+                            }
                         }
-                    }
+                    });
                 },
             );
             ui.add_space(2.0);
@@ -476,12 +500,8 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
             "Số lần mỗi giây chuột gửi tín hiệu về máy tính. Cao hơn thì mượt hơn nhưng tốn pin và CPU hơn. 1000 Hz là đủ cho hầu hết mọi người.",
         )),
         |ui| {
-            let opts: Vec<(u32, String)> = RATES
-                .iter()
-                .filter(|&&hz| hz <= st.max_report_rate)
-                .map(|&hz| (hz, format!("{hz} Hz")))
-                .collect();
-            if let Some(hz) = w::segmented(ui, Some(st.report_rate_hz), &opts) {
+            let count = RATES.iter().take_while(|&&(hz, _)| hz <= st.max_report_rate).count();
+            if let Some(hz) = w::segmented(ui, Some(st.report_rate_hz), &RATES[..count]) {
                 fb.report(d.set_report_rate(hz), || {
                     tr("Polling rate set to {v} Hz.", "Đã đặt tần số phản hồi {v} Hz.").replace("{v}", &hz.to_string())
                 });
@@ -497,12 +517,14 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
 }
 
 /// One DPI level as a card: color mark, "Level n", big number. The level in use is highlighted.
-fn dpi_card(ui: &mut Ui, idx: usize, dpi: u32, rgb: [u8; 3], active: bool) -> egui::Response {
+fn dpi_card(ui: &mut Ui, idx: usize, dpi: (u32, u32), rgb: [u8; 3], active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(108.0, 74.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let (fill, stroke) = if active {
             (pal::ACCENT_DIM, Stroke::new(2.0_f32, pal::ACCENT))
+        } else if resp.has_focus() {
+            (pal::CONTROL, Stroke::new(1.5_f32, pal::ACCENT))
         } else if resp.hovered() {
             (Color32::from_rgb(52, 57, 68), Stroke::new(1.0_f32, Color32::from_rgb(86, 93, 106)))
         } else {
@@ -518,11 +540,16 @@ fn dpi_card(ui: &mut Ui, idx: usize, dpi: u32, rgb: [u8; 3], active: bool) -> eg
             FontId::proportional(12.5),
             if active { pal::TEXT } else { pal::MUTED },
         );
+        let (text, size) = if dpi.0 == dpi.1 {
+            (dpi.0.to_string(), 22.0)
+        } else {
+            (format!("{}×{}", dpi.0, dpi.1), 15.0)
+        };
         p.text(
             rect.left_bottom() + vec2(12.0, -10.0),
             egui::Align2::LEFT_BOTTOM,
-            dpi.to_string(),
-            FontId::new(22.0, w::strong_family()),
+            text,
+            FontId::new(size, w::strong_family()),
             if active { Color32::WHITE } else { pal::TEXT },
         );
     }
@@ -533,9 +560,15 @@ fn dpi_card(ui: &mut Ui, idx: usize, dpi: u32, rgb: [u8; 3], active: bool) -> eg
 fn small_card(ui: &mut Ui, label: &str, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 74.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let stroke = if resp.hovered() { Color32::from_rgb(86, 93, 106) } else { pal::BORDER };
-        ui.painter().rect(rect, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
-        let color = if resp.hovered() { pal::TEXT } else { pal::MUTED };
+        let stroke = if resp.has_focus() {
+            Stroke::new(1.5_f32, pal::ACCENT)
+        } else if resp.hovered() {
+            Stroke::new(1.0_f32, Color32::from_rgb(86, 93, 106))
+        } else {
+            Stroke::new(1.0_f32, pal::BORDER)
+        };
+        ui.painter().rect(rect, CornerRadius::same(10), Color32::TRANSPARENT, stroke, StrokeKind::Inside);
+        let color = if resp.hovered() || resp.has_focus() { pal::TEXT } else { pal::MUTED };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(22.0), color);
     }
     resp.on_hover_text(tip)
@@ -555,14 +588,20 @@ fn dpi_editor(
         _ => current,
     };
     let (changed, commit) = if s.split_xy {
-        ui.label(w::muted(tr("Horizontal", "Ngang")));
-        let rx = ui.add(egui::DragValue::new(&mut x).range(50..=max).speed(10.0).suffix(" DPI"));
-        ui.add_space(8.0);
-        ui.label(w::muted(tr("Vertical", "Dọc")));
-        let ry = ui.add(egui::DragValue::new(&mut y).range(50..=max).speed(10.0).suffix(" DPI"));
-        (rx.changed() || ry.changed(), w::commit_now(&rx) || w::commit_now(&ry))
+        let mut ch = false;
+        let mut cm = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(w::muted(tr("Horizontal", "Ngang")));
+            let rx = ui.add(egui::DragValue::new(&mut x).range(50..=max).speed(10.0).suffix(" DPI"));
+            ui.add_space(6.0);
+            ui.label(w::muted(tr("Vertical", "Dọc")));
+            let ry = ui.add(egui::DragValue::new(&mut y).range(50..=max).speed(10.0).suffix(" DPI"));
+            ch = rx.changed() || ry.changed();
+            cm = w::commit_now(&rx) || w::commit_now(&ry);
+        });
+        (ch, cm)
     } else {
-        ui.spacing_mut().slider_width = (ui.available_width() - 120.0).clamp(160.0, 420.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 105.0).clamp(110.0, 420.0);
         let r = ui.add(
             egui::Slider::new(&mut x, 50..=max)
                 .logarithmic(true)
@@ -605,7 +644,7 @@ fn button_summary(st: &MouseState, s: &MouseUiState, i: usize) -> String {
 fn buttons_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback) {
     let st = d.state.clone();
     ui.horizontal_top(|ui| {
-        let list_w = 230.0;
+        let list_w = (ui.available_width() * 0.34).clamp(175.0, 225.0);
         ui.allocate_ui_with_layout(vec2(list_w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(list_w);
             ui.label(w::strong(tr("Buttons", "Các nút"), 15.5));
@@ -778,7 +817,7 @@ fn step_key_name(st: &MouseMacroStep) -> String {
     match st.key_type {
         1 => basic_key_name(st.code),
         2 => match st.code {
-            0xCD => tr("Play/Pause", "Phát/Dừng").into(),
+            0xCD => tr("Play / Pause", "Phát / Tạm dừng").into(),
             0xE9 => tr("Volume up", "Tăng âm lượng").into(),
             0xEA => tr("Volume down", "Giảm âm lượng").into(),
             0xE2 => tr("Mute", "Tắt tiếng").into(),
@@ -882,16 +921,28 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
         if part == w::DialogPart::Footer {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let can_save = (1..=MAX_MACRO_STEPS).contains(&dr.mac.steps.len());
-                if ui.add_enabled(can_save, w::primary_button(tr("Save to mouse", "Lưu vào chuột"))).clicked() {
+                let n = dr.mac.steps.len();
+                let can_save = (1..=MAX_MACRO_STEPS).contains(&n);
+                let save_btn = ui
+                    .add_enabled(can_save, w::primary_button(tr("Save to mouse", "Lưu vào chuột")))
+                    .on_disabled_hover_text(if n == 0 {
+                        tr("Add at least one step before saving.", "Hãy thêm ít nhất một bước trước khi lưu.")
+                    } else {
+                        tr("Too many steps — remove some before saving.", "Quá nhiều bước — hãy xoá bớt trước khi lưu.")
+                    });
+                if save_btn.clicked() {
                     save = true;
                 }
                 if ui.add(egui::Button::new(tr("Cancel", "Huỷ")).min_size(vec2(0.0, 32.0))).clicked() {
                     cancel = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clear_color = if dr.mac.steps.is_empty() { pal::FAINT } else { pal::DANGER };
                     if ui
-                        .add_enabled(!dr.mac.steps.is_empty(), egui::Button::new(tr("Clear all steps", "Xoá hết các bước")).frame(false))
+                        .add_enabled(
+                            !dr.mac.steps.is_empty(),
+                            egui::Button::new(RichText::new(tr("Clear all steps", "Xoá hết các bước")).color(clear_color)).frame(false),
+                        )
                         .clicked()
                     {
                         dr.mac.steps.clear();
@@ -944,7 +995,11 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for (start, len, label) in step_groups(&dr.mac.steps) {
-                        if ui.button(label).on_hover_text(tr("Click to remove", "Bấm để xoá")).clicked() {
+                        if ui
+                            .button(format!("{label} ×"))
+                            .on_hover_text(tr("Click to remove", "Bấm để xoá"))
+                            .clicked()
+                        {
                             remove = Some((start, len));
                         }
                     }
@@ -954,6 +1009,16 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
                 }
             }
         });
+        if n > MAX_MACRO_STEPS {
+            ui.label(
+                RichText::new(tr(
+                    "Too many steps — remove some before saving.",
+                    "Quá nhiều bước — hãy xoá bớt trước khi lưu.",
+                ))
+                .size(12.5)
+                .color(pal::DANGER),
+            );
+        }
         ui.add_space(8.0);
 
         w::setting_row(
@@ -966,7 +1031,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
             |ui| {
                 let r = ui.add(egui::TextEdit::singleline(&mut dr.text).hint_text("hello@example.com").desired_width(220.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button(tr("Add", "Thêm")).clicked() || enter) && !dr.text.is_empty() {
+                if (ui.add_enabled(!dr.text.is_empty(), egui::Button::new(tr("Add", "Thêm"))).clicked() || enter) && !dr.text.is_empty() {
                     let (steps, skipped) = text_to_steps(&dr.text, dr.delay_ms);
                     dr.mac.steps.extend(steps);
                     dr.skipped = skipped;
@@ -989,7 +1054,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
                 .height(320.0)
                 .show_ui(ui, |ui| {
                     for def in KEY_DEFS.iter().filter(|k| (0x04..=0xE7).contains(&k.code)) {
-                        ui.selectable_value(&mut dr.key, def.code, basic_key_name(def.code));
+                        ui.selectable_value(&mut dr.key, def.code, def.name);
                     }
                 });
             if ui.button(tr("Add", "Thêm")).clicked() {
@@ -1002,7 +1067,10 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
     if closed || cancel {
         s.draft = None;
     } else if save {
-        if let Some(dr) = s.draft.take() {
+        if let Some(mut dr) = s.draft.take() {
+            if dr.mac.name.trim().is_empty() {
+                dr.mac.name = format!("Macro {}", button + 1);
+            }
             let r = d.write_macro_slot(button, &dr.mac);
             let name = dr.mac.name.clone();
             if fb.report(r, || {
@@ -1154,6 +1222,7 @@ fn sensor_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mu
                         fb.report(d.set_angle_tune(on, st.angle_tune_deg), || on_off(title, on));
                     }
                     ui.add_space(8.0);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(90.0, 210.0);
                     ui.add_enabled_ui(st.angle_tune_enabled, |ui| {
                         if let Some(deg) = committed_slider(ui, s, "angle", st.angle_tune_deg as i32, -30..=30, "°") {
                             fb.report(d.set_angle_tune(true, deg as i8), || format!("{title}: {deg}°"));
@@ -1202,7 +1271,7 @@ fn power_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut
             let title = tr("Sensor mode", "Chế độ cảm biến");
             w::setting_row(ui, title, None, |ui| {
                 let opts = [
-                    (0u8, tr("Power saving", "Tiết kiệm")),
+                    (0u8, tr("Power saving", "Tiết kiệm pin")),
                     (1, tr("High performance", "Hiệu năng cao")),
                     (2, tr("Maximum", "Tối đa")),
                 ];
@@ -1227,6 +1296,7 @@ fn power_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut
                         fb.report(d.set_performance_state(on), || on_off(title, on));
                     }
                     ui.add_space(8.0);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 95.0).clamp(90.0, 210.0);
                     ui.add_enabled_ui(st.performance_state, |ui| {
                         let cur = st.performance_minutes.clamp(1, 30) as i32;
                         if let Some(m) = committed_slider(ui, s, "perf_min", cur, 1..=30, tr(" min", " phút")) {
@@ -1237,7 +1307,7 @@ fn power_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut
             );
             w::row_gap(ui);
 
-            let title = tr("Sleep after", "Tự nghỉ sau");
+            let title = tr("Sleep after", "Tự ngủ sau");
             w::setting_row(
                 ui,
                 title,
@@ -1289,20 +1359,6 @@ fn battery_card(ui: &mut Ui, st: &MouseState) {
         BatteryStatus::Low => tr("Low — charge soon", "Pin yếu — nên sạc sớm"),
         BatteryStatus::OnBattery => tr("On battery", "Đang dùng pin"),
     };
-    let how = format!(
-        "{}\n\n{}: {}%\n{}: {}%\n{}: {}%",
-        tr(
-            "Worked out like VGN VHUB: from the battery voltage, changing at most 1 % every 10 s so it doesn't jump. While charging it stays up to 10 % behind the voltage (charging inflates it), climbs 1 %/min from 85 %, and shows 100 % only after the mouse reports full 8 times in a row. On battery it drops to 15 % as soon as the mouse reports ≤ 15 %.",
-            "Tính giống VGN VHUB: dựa trên điện áp pin, mỗi 10 giây chỉ đổi tối đa 1% nên không nhảy số. Khi sạc, con số đi sau điện áp tới 10% (vì lúc sạc điện áp cao hơn thực tế), từ 85% tăng 1% mỗi phút và chỉ hiện 100% khi chuột báo đầy 8 lần liên tiếp. Khi dùng pin, chuột báo ≤ 15% thì con số về ngay 15%.",
-        ),
-        tr("Shown", "Đang hiển thị"),
-        st.battery_level,
-        tr("From the voltage", "Theo điện áp"),
-        st.battery_voltage_level,
-        tr("Reported by the mouse chip", "Chip chuột báo"),
-        st.battery_raw_level,
-    );
-
     w::card(ui, |ui| {
         ui.horizontal(|ui| {
             draw_battery(ui, st.battery_level, color, st.battery_charging);
@@ -1311,9 +1367,27 @@ fn battery_card(ui: &mut Ui, st: &MouseState) {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.label(w::strong(format!("{}%", st.battery_level), 30.0));
-                    w::info_icon(ui, &how);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    let c = if resp.hovered() { pal::TEXT } else { pal::FAINT };
+                    ui.painter().circle_stroke(rect.center(), 6.5, Stroke::new(1.2_f32, c));
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "?", FontId::proportional(10.0), c);
+                    resp.on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "{}\n\n{}: {}%\n{}: {}%\n{}: {}%",
+                            tr(
+                                "Worked out like VGN VHUB: from the battery voltage, changing at most 1% every 10 s so it doesn't jump. While charging it stays up to 10% behind the voltage (charging inflates it), climbs 1%/min from 85%, and shows 100% only after the mouse reports full 8 times in a row. On battery it drops to 15% as soon as the mouse reports ≤ 15%.",
+                                "Tính giống VGN VHUB: dựa trên điện áp pin, mỗi 10 giây chỉ đổi tối đa 1% nên không nhảy số. Khi sạc, con số đi sau điện áp tới 10% (vì lúc sạc điện áp cao hơn thực tế), từ 85% tăng 1% mỗi phút và chỉ hiện 100% khi chuột báo đầy 8 lần liên tiếp. Khi dùng pin, chuột báo ≤ 15% thì con số về ngay 15%.",
+                            ),
+                            tr("Shown", "Đang hiển thị"),
+                            st.battery_level,
+                            tr("From the voltage", "Theo điện áp"),
+                            st.battery_voltage_level,
+                            tr("Reported by the mouse chip", "Chip chuột báo"),
+                            st.battery_raw_level,
+                        ));
+                    });
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     w::dot(ui, color);
                     let link = if st.battery_charging && st.is_wired { tr(" (cable)", " (qua cáp)") } else { "" };
                     ui.label(RichText::new(format!("{label}{link}")).color(pal::TEXT));
@@ -1367,14 +1441,24 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
                     .replace("{s}", st.sensor.name())
                     .replace("{m}", &st.sensor.max_dpi().to_string()),
             ),
-            (tr("Mouse firmware", "Firmware chuột"), st.fw_device.clone()),
+            (
+                tr("Mouse firmware", "Firmware chuột"),
+                if st.fw_device.is_empty() { "—".into() } else { st.fw_device.clone() },
+            ),
         ];
         if !st.is_wired {
-            rows.push((tr("Receiver firmware", "Firmware đầu thu"), st.fw_dongle.clone()));
+            rows.push((
+                tr("Receiver firmware", "Firmware đầu thu"),
+                if st.fw_dongle.is_empty() { "—".into() } else { st.fw_dongle.clone() },
+            ));
         }
         rows.push((
             tr("Battery", "Pin"),
-            format!("{}% · {} V", st.battery_level, volts(st.battery_voltage_mv)),
+            if st.online {
+                format!("{}% · {} V", st.battery_level, volts(st.battery_voltage_mv))
+            } else {
+                tr("Asleep", "Đang ngủ").into()
+            },
         ));
         rows.push((tr("Device ID", "Mã thiết bị"), format!("{:04X}:{:04X}", st.vid, st.pid)));
         w::info_grid(ui, "mouse_info", &rows);
@@ -1408,7 +1492,7 @@ fn handle_confirm(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSt
                 "Every DPI level, button function, macro and sensor setting on the mouse goes back to factory defaults. This can't be undone.",
                 "Mọi mức DPI, chức năng nút, macro và cài đặt cảm biến trên chuột sẽ về mặc định của nhà sản xuất. Không thể hoàn tác.",
             ),
-            tr("Reset mouse", "Khôi phục"),
+            tr("Reset mouse", "Khôi phục chuột"),
             true,
         ),
         Some(Confirm::DropLeftClick { button, .. }) => w::confirm_dialog(

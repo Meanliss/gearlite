@@ -49,18 +49,32 @@ impl Preset {
 
     fn hint(self) -> &'static str {
         match self {
-            Preset::Typing => tr("Deeper press, fewer accidental keys.", "Ấn sâu hơn, ít gõ nhầm."),
+            Preset::Typing => tr("Deeper press, fewer accidental keys.", "Nhấn sâu hơn, ít gõ nhầm."),
             Preset::Balanced => tr("A middle ground for everyday use.", "Dùng hằng ngày, cân bằng."),
-            Preset::Gaming => tr("Very light press, instant repeat.", "Ấn rất nhẹ, lặp phím tức thì."),
+            Preset::Gaming => tr("Very light press, instant repeat.", "Nhấn rất nhẹ, lặp phím tức thì."),
         }
     }
 
-    fn apply(self, p: &mut HeProfileConfig) {
-        let (act, rt, sens, dz) = match self {
+    fn values(self) -> (f32, bool, f32, f32) {
+        match self {
             Preset::Typing => (2.0, false, 0.30, 0.20),
             Preset::Balanced => (1.2, true, 0.30, 0.10),
             Preset::Gaming => (0.6, true, 0.10, 0.10),
-        };
+        }
+    }
+
+    fn matches(self, p: &HeProfileConfig) -> bool {
+        let (act, rt, sens, dz) = self.values();
+        let eq = |a: f32, b: f32| (a - b).abs() < 0.01;
+        eq(p.global_actuation_mm, act)
+            && p.global_rt_enabled == rt
+            && (!rt || (eq(p.global_rt_press_mm, sens) && eq(p.global_rt_release_mm, sens)))
+            && eq(p.top_deadzone_mm, dz)
+            && eq(p.bottom_deadzone_mm, dz)
+    }
+
+    fn apply(self, p: &mut HeProfileConfig) {
+        let (act, rt, sens, dz) = self.values();
         p.global_actuation_mm = act;
         p.global_rt_enabled = rt;
         p.global_rt_press_mm = sens;
@@ -99,8 +113,8 @@ pub fn show(
             &[
                 tr("Plug the keyboard in with a USB cable.", "Cắm bàn phím vào máy bằng cáp USB."),
                 tr(
-                    "For a QMK Hall Effect keyboard: open Keyboard → Device and turn on “This keyboard has magnetic switches”.",
-                    "Với bàn phím QMK Hall Effect: vào Bàn phím → Thiết bị và bật “Bàn phím này dùng phím từ”.",
+                    "For a QMK Hall Effect keyboard: open Keyboard, press ⚙ in the top-right, and turn on “Has magnetic switches”.",
+                    "Với bàn phím QMK Hall Effect: vào Bàn phím, bấm ⚙ ở góc trên bên phải và bật “Dùng phím từ”.",
                 ),
                 tr("Press the button below.", "Bấm nút bên dưới."),
             ],
@@ -130,16 +144,12 @@ pub fn show(
         (pal::OK, tr("Applied", "Đã áp dụng").to_string())
     };
     let chips = [(pal::OK, link), state_chip];
-    w::device_header(ui, "⌨", &name, &chips, |ui| {
+    let wide_header = ui.available_width() >= 720.0;
+    let mut do_apply = false;
+    let mut open_calibrate = false;
+    let mut draw_actions = |ui: &mut Ui| {
         if ui.add(w::primary_button(tr("Apply to keyboard", "Áp dụng vào bàn phím"))).clicked() {
-            let res = if live_sparklink {
-                sparklink.apply_global_performance(&s.profile)
-            } else {
-                send_qmk_he(qmk, qmk_channel, &s.profile)
-            };
-            if fb.report(res, || tr("Settings applied to the keyboard.", "Đã áp dụng cài đặt vào bàn phím.").into()) {
-                s.applied = Some(s.profile.clone());
-            }
+            do_apply = true;
         }
         w::info_icon(
             ui,
@@ -157,15 +167,37 @@ pub fn show(
                 ))
                 .clicked()
         {
-            s.confirm_calibrate = true;
+            open_calibrate = true;
         }
-    });
+    };
+    if wide_header {
+        w::device_header(ui, "⌨", &name, &chips, draw_actions);
+    } else {
+        w::device_header(ui, "⌨", &name, &chips, |_| {});
+        ui.horizontal_wrapped(|ui| {
+            draw_actions(ui);
+        });
+        ui.add_space(10.0);
+    }
+    if do_apply {
+        let res = if live_sparklink {
+            sparklink.apply_global_performance(&s.profile)
+        } else {
+            send_qmk_he(qmk, qmk_channel, &s.profile)
+        };
+        if fb.report(res, || tr("Settings applied to the keyboard.", "Đã áp dụng cài đặt vào bàn phím.").into()) {
+            s.applied = Some(s.profile.clone());
+        }
+    }
+    if open_calibrate {
+        s.confirm_calibrate = true;
+    }
 
     egui::ScrollArea::vertical().id_salt("he").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(w::muted(tr("Presets", "Mẫu có sẵn")));
             for p in [Preset::Typing, Preset::Balanced, Preset::Gaming] {
-                if w::choice_chip(ui, false, p.label()).on_hover_text(p.hint()).clicked() {
+                if w::choice_chip(ui, p.matches(&s.profile), p.label()).on_hover_text(p.hint()).clicked() {
                     p.apply(&mut s.profile);
                     fb.info(
                         tr("Loaded “{p}”. Press “Apply to keyboard” to use it.", "Đã chọn mẫu “{p}”. Bấm “Áp dụng vào bàn phím” để dùng.")
@@ -175,6 +207,21 @@ pub fn show(
             }
         });
         ui.add_space(10.0);
+
+        if !live_qmk
+            && (s.profile.global_actuation_mm <= s.profile.top_deadzone_mm
+                || s.profile.global_actuation_mm >= TRAVEL_MM - s.profile.bottom_deadzone_mm)
+        {
+            w::callout(
+                ui,
+                w::Tone::Warn,
+                tr(
+                    "The actuation point sits inside a dead zone. Move it between the top and bottom dead zones so keys register reliably.",
+                    "Điểm kích hoạt đang nằm trong vùng bỏ qua. Hãy đặt nó giữa hai vùng bỏ qua trên và dưới để phím nhận ổn định.",
+                ),
+            );
+            ui.add_space(10.0);
+        }
 
         w::section(ui, tr("Key travel", "Hành trình phím"), None, |ui| travel_diagram(ui, &s.profile, live_qmk));
         settings_form(ui, &mut s.profile, live_qmk);
@@ -187,7 +234,7 @@ pub fn show(
             tr("Calibrate the switches", "Hiệu chỉnh phím"),
             tr(
                 "After you press Start, slowly press every key all the way down once, then let go. Don't rest your hands on the keyboard while calibrating.",
-                "Sau khi bấm Bắt đầu, hãy ấn từ từ từng phím xuống hết cỡ một lần rồi thả ra. Đừng đặt tay lên bàn phím trong lúc hiệu chỉnh.",
+                "Sau khi bấm Bắt đầu, hãy nhấn từ từ từng phím xuống hết cỡ một lần rồi thả ra. Đừng đặt tay lên bàn phím trong lúc hiệu chỉnh.",
             ),
             tr("Start", "Bắt đầu"),
             false,
@@ -199,7 +246,7 @@ pub fn show(
                 fb.report(sparklink.start_calibration(), || {
                     tr(
                         "Calibration started — press every key all the way down once.",
-                        "Đã bắt đầu hiệu chỉnh — hãy ấn từng phím xuống hết cỡ một lần.",
+                        "Đã bắt đầu hiệu chỉnh — hãy nhấn từng phím xuống hết cỡ một lần.",
                     )
                     .into()
                 });
@@ -219,7 +266,7 @@ fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
             tr("Actuation point", "Điểm kích hoạt"),
             Some(tr(
                 "How far you press before the key registers. Smaller = more sensitive.",
-                "Ấn sâu bao nhiêu thì phím được nhận. Nhỏ hơn = nhạy hơn.",
+                "Nhấn sâu bao nhiêu thì phím được nhận. Nhỏ hơn = nhạy hơn.",
             )),
             |ui| mm_slider(ui, &mut p.global_actuation_mm, 0.1..=TRAVEL_MM),
         );
@@ -229,7 +276,7 @@ fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
             "Rapid Trigger",
             Some(tr(
                 "The key releases as soon as it starts moving up and presses again as soon as it moves down — no need to pass the actuation point again.",
-                "Phím nhả ngay khi bắt đầu nhấc lên và nhận lại ngay khi ấn xuống — không cần đi qua điểm kích hoạt lần nữa.",
+                "Phím nhả ngay khi bắt đầu nhấc lên và nhận lại ngay khi nhấn xuống — không cần đi qua điểm kích hoạt lần nữa.",
             )),
             |ui| {
                 w::toggle(ui, &mut p.global_rt_enabled);
@@ -239,8 +286,8 @@ fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
             w::row_gap(ui);
             w::setting_row(
                 ui,
-                tr("Re-press distance", "Độ nhạy khi ấn lại"),
-                Some(tr("How far down counts as a new press.", "Ấn xuống bao nhiêu thì tính là một lần nhấn mới.")),
+                tr("Re-press distance", "Độ nhạy khi nhấn lại"),
+                Some(tr("How far down counts as a new press.", "Nhấn xuống bao nhiêu thì tính là một lần nhấn mới.")),
                 |ui| mm_slider(ui, &mut p.global_rt_press_mm, 0.05..=2.0),
             );
             w::row_gap(ui);
@@ -284,7 +331,8 @@ fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
 /// One key's travel from rest (left) to fully pressed (right): dead zones shaded,
 /// actuation point marked. Redrawn live as the sliders move.
 fn travel_diagram(ui: &mut Ui, p: &HeProfileConfig, qmk: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 78.0), Sense::hover());
+    let height = if p.global_rt_enabled { 96.0 } else { 78.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter_at(rect);
     let font = FontId::proportional(12.5);
     let bar = Rect::from_min_max(
@@ -294,26 +342,31 @@ fn travel_diagram(ui: &mut Ui, p: &HeProfileConfig, qmk: bool) {
     let x_of = |mm: f32| bar.left() + (mm / TRAVEL_MM).clamp(0.0, 1.0) * bar.width();
 
     painter.rect_filled(bar, CornerRadius::same(4), pal::CONTROL);
-    if !qmk {
-        let shade = Color32::from_rgb(78, 82, 94);
-        painter.rect_filled(
-            Rect::from_min_max(bar.min, Pos2::new(x_of(p.top_deadzone_mm), bar.bottom())),
-            CornerRadius::same(4),
-            shade,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(x_of(TRAVEL_MM - p.bottom_deadzone_mm), bar.top()), bar.max),
-            CornerRadius::same(4),
-            shade,
-        );
-    }
-    // Pressed region past the actuation point.
+    // Pressed region past the actuation point (stops before bottom dead zone when shown).
     let x = x_of(p.global_actuation_mm);
+    let active_right = if qmk { bar.right() } else { x_of(TRAVEL_MM - p.bottom_deadzone_mm).max(x) };
     painter.rect_filled(
-        Rect::from_min_max(Pos2::new(x, bar.top()), bar.max),
+        Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(active_right, bar.bottom())),
         CornerRadius::same(4),
         pal::ACCENT.gamma_multiply(0.25),
     );
+    if !qmk {
+        let shade = Color32::from_rgb(78, 82, 94);
+        if p.top_deadzone_mm > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_max(bar.min, Pos2::new(x_of(p.top_deadzone_mm), bar.bottom())),
+                CornerRadius::same(4),
+                shade,
+            );
+        }
+        if p.bottom_deadzone_mm > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x_of(TRAVEL_MM - p.bottom_deadzone_mm), bar.top()), bar.max),
+                CornerRadius::same(4),
+                shade,
+            );
+        }
+    }
     painter.vline(x, bar.top() - 6.0..=bar.bottom() + 6.0, Stroke::new(2.5_f32, pal::ACCENT));
     let label = format!("{} {:.2} mm", tr("Actuation", "Kích hoạt"), p.global_actuation_mm);
     let align = if x > bar.center().x { egui::Align2::RIGHT_BOTTOM } else { egui::Align2::LEFT_BOTTOM };
@@ -329,13 +382,13 @@ fn travel_diagram(ui: &mut Ui, p: &HeProfileConfig, qmk: bool) {
     painter.text(
         Pos2::new(bar.right(), bar.bottom() + 6.0),
         egui::Align2::RIGHT_TOP,
-        tr("Fully pressed · 4 mm", "Ấn hết · 4 mm"),
+        tr("Fully pressed · 4 mm", "Nhấn hết · 4 mm"),
         font.clone(),
         pal::MUTED,
     );
     if p.global_rt_enabled {
         painter.text(
-            Pos2::new(bar.center().x, bar.bottom() + 6.0),
+            Pos2::new(bar.center().x, bar.bottom() + 24.0),
             egui::Align2::CENTER_TOP,
             format!("Rapid Trigger: ↓ {:.2} mm · ↑ {:.2} mm", p.global_rt_press_mm, p.global_rt_release_mm),
             font,

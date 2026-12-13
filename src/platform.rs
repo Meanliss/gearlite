@@ -2,6 +2,11 @@
 //! startup registry entry, and live memory usage reporting.
 
 #[cfg(windows)]
+use std::cell::Cell;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT,
@@ -12,8 +17,9 @@ use windows_sys::Win32::{
     System::{
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+            REG_SZ,
         },
         Threading::{
             CreateMutexW, GetCurrentProcess, OpenMutexW, SetProcessWorkingSetSize,
@@ -139,8 +145,11 @@ pub fn focus_existing_window() {
         let title = to_wide(WINDOW_TITLE);
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
             SetForegroundWindow(hwnd);
         }
     }
@@ -209,8 +218,25 @@ pub fn set_autostart(enable: bool, lang: &str) -> Result<(), String> {
         let subkey = to_wide(RUN_SUBKEY);
         let val_name = to_wide(RUN_VALUE_NAME);
         let mut hkey: HKEY = std::ptr::null_mut();
-        let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        let status = if enable {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey)
+        };
         if status != 0 {
+            if !enable && status == 2 {
+                return Ok(());
+            }
             return Err(format!("Failed to open HKCU Run key (code {status})"));
         }
         let res = if enable {
@@ -255,8 +281,10 @@ const MULTIMON_SUBCLASS_ID: usize = 0x474C_4450;
 struct MultiMonFixState {
     min_inner_w: f32,
     min_inner_h: f32,
-    in_dpi_change: bool,
-    pending_dpi_rect: Option<RECT>,
+    in_dpi_change: Cell<bool>,
+    pending_dpi_rect: Cell<Option<RECT>>,
+    reentry_depth: Cell<u32>,
+    destroyed: Cell<bool>,
 }
 
 /// Work around three Windows multi-monitor bugs in `winit 0.30` / `egui-winit 0.31`:
@@ -271,19 +299,29 @@ struct MultiMonFixState {
 /// 3. Restoring a saved window on a negative-coordinate secondary monitor with a different
 ///    DPI can place it off-screen (`egui#4918`); we clamp it back onto the nearest work area.
 #[cfg(windows)]
+static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
 pub fn install_multimonitor_window_fix(hwnd_raw: isize, min_inner_w: f32, min_inner_h: f32) {
     let hwnd = hwnd_raw as HWND;
     if hwnd.is_null() {
         return;
     }
-    let state = Box::into_raw(Box::new(MultiMonFixState {
-        min_inner_w,
-        min_inner_h,
-        in_dpi_change: false,
-        pending_dpi_rect: None,
-    }));
     unsafe {
+        if SUBCLASSED_HWND.swap(hwnd_raw, Ordering::AcqRel) == hwnd_raw {
+            ensure_window_on_screen(hwnd);
+            return;
+        }
+        let state = Box::into_raw(Box::new(MultiMonFixState {
+            min_inner_w,
+            min_inner_h,
+            in_dpi_change: Cell::new(false),
+            pending_dpi_rect: Cell::new(None),
+            reentry_depth: Cell::new(0),
+            destroyed: Cell::new(false),
+        }));
         if SetWindowSubclass(hwnd, Some(multimonitor_subclass_proc), MULTIMON_SUBCLASS_ID, state as usize) == 0 {
+            SUBCLASSED_HWND.compare_exchange(hwnd_raw, 0, Ordering::AcqRel, Ordering::Relaxed).ok();
             drop(Box::from_raw(state));
             return;
         }
@@ -300,54 +338,69 @@ unsafe extern "system" fn multimonitor_subclass_proc(
     _uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
-    let state = ref_data as *mut MultiMonFixState;
+    let state = ref_data as *const MultiMonFixState;
+    if state.is_null() {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
     unsafe {
-        match msg {
-            WM_DPICHANGED if !state.is_null() && lparam != 0 => {
-                let st = &mut *state;
-                if st.in_dpi_change {
-                    return 0;
+        // Track re-entrancy with Cell fields only (never hold `&mut` across DefSubclassProc)
+        // and defer freeing `state` until the outermost frame exits if WM_NCDESTROY nests.
+        (*state).reentry_depth.set((*state).reentry_depth.get() + 1);
+        let res = match msg {
+            WM_DPICHANGED if lparam != 0 => {
+                if (*state).in_dpi_change.get() {
+                    0
+                } else {
+                    let suggested = *(lparam as *const RECT);
+                    (*state).in_dpi_change.set(true);
+                    (*state).pending_dpi_rect.set(Some(suggested));
+                    let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    (*state).pending_dpi_rect.set(None);
+                    (*state).in_dpi_change.set(false);
+                    r
                 }
-                let suggested = *(lparam as *const RECT);
-                st.in_dpi_change = true;
-                st.pending_dpi_rect = Some(suggested);
-                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-                st.pending_dpi_rect = None;
-                st.in_dpi_change = false;
-                return res;
             }
-            WM_WINDOWPOSCHANGING if !state.is_null() && lparam != 0 => {
-                let st = &mut *state;
+            WM_WINDOWPOSCHANGING if lparam != 0 => {
                 let wp = &mut *(lparam as *mut WINDOWPOS);
                 if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) == 0 {
-                    if let Some(r) = st.pending_dpi_rect.take() {
-                        let (min_w, min_h) = min_outer_size_for_dpi(hwnd, st.min_inner_w, st.min_inner_h);
+                    if let Some(r) = (*state).pending_dpi_rect.take() {
+                        let (min_w, min_h) = min_outer_size_for_dpi(
+                            hwnd,
+                            (*state).min_inner_w,
+                            (*state).min_inner_h,
+                        );
                         wp.x = r.left;
                         wp.y = r.top;
                         wp.cx = (r.right - r.left).max(min_w);
                         wp.cy = (r.bottom - r.top).max(min_h);
                     }
                 }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
             }
-            WM_GETMINMAXINFO if !state.is_null() && lparam != 0 => {
-                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-                let st = &*state;
-                let (min_w, min_h) = min_outer_size_for_dpi(hwnd, st.min_inner_w, st.min_inner_h);
+            WM_GETMINMAXINFO if lparam != 0 => {
+                let min_inner_w = (*state).min_inner_w;
+                let min_inner_h = (*state).min_inner_h;
+                let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let (min_w, min_h) = min_outer_size_for_dpi(hwnd, min_inner_w, min_inner_h);
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 mmi.ptMinTrackSize.x = min_w;
                 mmi.ptMinTrackSize.y = min_h;
-                return res;
+                r
             }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(multimonitor_subclass_proc), MULTIMON_SUBCLASS_ID);
-                if !state.is_null() {
-                    drop(Box::from_raw(state));
-                }
-                return DefSubclassProc(hwnd, msg, wparam, lparam);
+                SUBCLASSED_HWND.compare_exchange(hwnd as isize, 0, Ordering::AcqRel, Ordering::Relaxed).ok();
+                (*state).destroyed.set(true);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
             }
-            _ => {}
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        };
+        let remaining = (*state).reentry_depth.get().saturating_sub(1);
+        (*state).reentry_depth.set(remaining);
+        if remaining == 0 && (*state).destroyed.get() {
+            drop(Box::from_raw(state as *mut MultiMonFixState));
         }
-        DefSubclassProc(hwnd, msg, wparam, lparam)
+        res
     }
 }
 

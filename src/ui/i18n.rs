@@ -5,6 +5,7 @@
 //! use `{name}` placeholders filled with `.replace("{name}", ...)`.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,13 +16,16 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// Vietnamese when Windows is set to Vietnamese, English otherwise.
+    /// Vietnamese when Windows is set to Vietnamese, English otherwise (cached once).
     pub fn system_default() -> Self {
-        if crate::platform::system_prefers_vietnamese() {
-            Lang::Vi
-        } else {
-            Lang::En
-        }
+        static SYSTEM_LANG: OnceLock<Lang> = OnceLock::new();
+        *SYSTEM_LANG.get_or_init(|| {
+            if crate::platform::system_prefers_vietnamese() {
+                Lang::Vi
+            } else {
+                Lang::En
+            }
+        })
     }
 
     /// Value for the `--lang` argument passed to the tray process.
