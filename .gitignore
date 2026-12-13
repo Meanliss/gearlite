@@ -1,0 +1,11 @@
+# Build output
+/target/
+
+# Local screenshot runs (README images live in docs/images)
+/shots*/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db

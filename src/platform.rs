@@ -1,0 +1,415 @@
+//! Windows platform helpers: low-RAM working-set trim, single-instance mutexes,
+//! startup registry entry, and live memory usage reporting.
+
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT,
+        WPARAM,
+    },
+    Globalization::{GetUserDefaultLangID, GetUserDefaultUILanguage},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+        },
+        Threading::{
+            CreateMutexW, GetCurrentProcess, OpenMutexW, SetProcessWorkingSetSize,
+        },
+    },
+    UI::{
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            FindWindowW, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, PostMessageW,
+            SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOWPOS,
+            WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+        },
+    },
+};
+
+pub const WINDOW_TITLE: &str = "GearLite";
+pub const MUTEX_GUI: &str = "Local\\GearLite_GUI_Mutex";
+pub const MUTEX_TRAY: &str = "Local\\GearLite_Tray_Mutex";
+pub const TRAY_WINDOW_CLASS: &str = "GearLiteTrayWindowClass";
+
+/// True when the Windows display language or regional format is Vietnamese.
+pub fn system_prefers_vietnamese() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        const LANG_VIETNAMESE: u16 = 0x2A;
+        (GetUserDefaultUILanguage() & 0x3FF) == LANG_VIETNAMESE
+            || (GetUserDefaultLangID() & 0x3FF) == LANG_VIETNAMESE
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Ask Windows to trim unused pages from this process's working set.
+pub fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
+}
+
+/// Return current process working set (RSS) in megabytes.
+pub fn current_ram_mb() -> f32 {
+    #[cfg(windows)]
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            return pmc.WorkingSetSize as f32 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+pub struct NamedMutexGuard {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+pub fn try_acquire_mutex(name: &str) -> Option<NamedMutexGuard> {
+    #[cfg(windows)]
+    unsafe {
+        let w = to_wide(name);
+        let handle = CreateMutexW(std::ptr::null(), 1, w.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(NamedMutexGuard { handle })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Some(NamedMutexGuard {})
+    }
+}
+
+pub fn is_mutex_held(name: &str) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let w = to_wide(name);
+        let handle = OpenMutexW(0x0010_0000, 0, w.as_ptr());
+        if handle.is_null() {
+            false
+        } else {
+            CloseHandle(handle);
+            true
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+pub fn focus_existing_window() {
+    #[cfg(windows)]
+    unsafe {
+        let title = to_wide(WINDOW_TITLE);
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn spawn_self(args: &[&str]) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(args).spawn();
+    }
+}
+
+/// Start the tray icon process if it isn't running. `lang` is "en" or "vi".
+pub fn ensure_tray_daemon_running(lang: &str) {
+    if !is_mutex_held(MUTEX_TRAY) {
+        spawn_self(&["--tray", "--lang", lang]);
+    }
+}
+
+/// Ask a running tray icon process to quit (used when the user picks "Quit completely").
+pub fn stop_tray_daemon() {
+    #[cfg(windows)]
+    unsafe {
+        let class = to_wide(TRAY_WINDOW_CLASS);
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "GearLite";
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let subkey = to_wide(RUN_SUBKEY);
+        let val_name = to_wide(RUN_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut size: u32 = 0;
+        let exists = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) == 0;
+        RegCloseKey(hkey);
+        exists
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Add or remove the "start with Windows" entry. `lang` is passed on to the tray process.
+pub fn set_autostart(enable: bool, lang: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let subkey = to_wide(RUN_SUBKEY);
+        let val_name = to_wide(RUN_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if status != 0 {
+            return Err(format!("Failed to open HKCU Run key (code {status})"));
+        }
+        let res = if enable {
+            let cmd = format!("\"{}\" --tray --lang {lang}", exe.display());
+            let wide_cmd = to_wide(&cmd);
+            let byte_len = (wide_cmd.len() * 2) as u32;
+            let st = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_cmd.as_ptr() as *const u8,
+                byte_len,
+            );
+            if st == 0 {
+                Ok(())
+            } else {
+                Err(format!("Failed to write Run registry value (code {st})"))
+            }
+        } else {
+            let st = RegDeleteValueW(hkey, val_name.as_ptr());
+            if st == 0 || st == 2 {
+                Ok(())
+            } else {
+                Err(format!("Failed to remove Run registry value (code {st})"))
+            }
+        };
+        RegCloseKey(hkey);
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enable, lang);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+const MULTIMON_SUBCLASS_ID: usize = 0x474C_4450;
+
+#[cfg(windows)]
+struct MultiMonFixState {
+    min_inner_w: f32,
+    min_inner_h: f32,
+    in_dpi_change: bool,
+    pending_dpi_rect: Option<RECT>,
+}
+
+/// Work around three Windows multi-monitor bugs in `winit 0.30` / `egui-winit 0.31`:
+/// 1. `winit`'s `WM_DPICHANGED` handler ignores Windows' `suggested_rect` and calls
+///    `MonitorFromWindow` during an active drag (which still points to the *old* monitor on
+///    Windows 11 24H2+), nudging the window backwards across the seam and causing DPI
+///    ping-pong, double-scaling, and stalls. We let `winit` update its scale factor and emit
+///    `ScaleFactorChanged`, while rewriting its `SetWindowPos` inside `WM_WINDOWPOSCHANGING`
+///    to Windows' exact `suggested_rect`.
+/// 2. `egui-winit` freezes `min_inner_size` in startup physical pixels; we enforce it live
+///    from `GetDpiForWindow` in `WM_GETMINMAXINFO`.
+/// 3. Restoring a saved window on a negative-coordinate secondary monitor with a different
+///    DPI can place it off-screen (`egui#4918`); we clamp it back onto the nearest work area.
+#[cfg(windows)]
+pub fn install_multimonitor_window_fix(hwnd_raw: isize, min_inner_w: f32, min_inner_h: f32) {
+    let hwnd = hwnd_raw as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let state = Box::into_raw(Box::new(MultiMonFixState {
+        min_inner_w,
+        min_inner_h,
+        in_dpi_change: false,
+        pending_dpi_rect: None,
+    }));
+    unsafe {
+        if SetWindowSubclass(hwnd, Some(multimonitor_subclass_proc), MULTIMON_SUBCLASS_ID, state as usize) == 0 {
+            drop(Box::from_raw(state));
+            return;
+        }
+        ensure_window_on_screen(hwnd);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn multimonitor_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let state = ref_data as *mut MultiMonFixState;
+    unsafe {
+        match msg {
+            WM_DPICHANGED if !state.is_null() && lparam != 0 => {
+                let st = &mut *state;
+                if st.in_dpi_change {
+                    return 0;
+                }
+                let suggested = *(lparam as *const RECT);
+                st.in_dpi_change = true;
+                st.pending_dpi_rect = Some(suggested);
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                st.pending_dpi_rect = None;
+                st.in_dpi_change = false;
+                return res;
+            }
+            WM_WINDOWPOSCHANGING if !state.is_null() && lparam != 0 => {
+                let st = &mut *state;
+                let wp = &mut *(lparam as *mut WINDOWPOS);
+                if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) == 0 {
+                    if let Some(r) = st.pending_dpi_rect.take() {
+                        let (min_w, min_h) = min_outer_size_for_dpi(hwnd, st.min_inner_w, st.min_inner_h);
+                        wp.x = r.left;
+                        wp.y = r.top;
+                        wp.cx = (r.right - r.left).max(min_w);
+                        wp.cy = (r.bottom - r.top).max(min_h);
+                    }
+                }
+            }
+            WM_GETMINMAXINFO if !state.is_null() && lparam != 0 => {
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let st = &*state;
+                let (min_w, min_h) = min_outer_size_for_dpi(hwnd, st.min_inner_w, st.min_inner_h);
+                let mmi = &mut *(lparam as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
+                return res;
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(multimonitor_subclass_proc), MULTIMON_SUBCLASS_ID);
+                if !state.is_null() {
+                    drop(Box::from_raw(state));
+                }
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn min_outer_size_for_dpi(hwnd: HWND, min_inner_w: f32, min_inner_h: f32) -> (i32, i32) {
+    unsafe {
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            d => d,
+        };
+        let scale = dpi as f32 / 96.0;
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: (min_inner_w * scale).round() as i32,
+            bottom: (min_inner_h * scale).round() as i32,
+        };
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        AdjustWindowRectExForDpi(&mut r, style, 0, ex_style, dpi);
+        (r.right - r.left, r.bottom - r.top)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn ensure_window_on_screen(hwnd: HWND) {
+    unsafe {
+        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if mon.is_null() {
+            return;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return;
+        }
+        let work = mi.rcWork;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let overlap_x = rect.right.min(work.right) - rect.left.max(work.left);
+        let title_visible = rect.top >= work.top && rect.top <= work.bottom - 40;
+        if overlap_x < 120.min(w) || !title_visible {
+            let max_x = (work.right - w).max(work.left);
+            let max_y = (work.bottom - h).max(work.top);
+            let x = rect.left.clamp(work.left, max_x);
+            let y = rect.top.clamp(work.top, max_y);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}

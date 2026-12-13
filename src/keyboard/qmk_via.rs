@@ -1,0 +1,723 @@
+//! Standard QMK / VIA Raw HID Driver (Usage Page 0xFF60, Usage 0x0061)
+//! Supports VIA Protocol v9-v12, dynamic keymaps, 16-slot macros,
+//! RGBLight / RGBMatrix / Backlight, live switch matrix tester, VIA JSON layout import,
+//! and QMK-HE VIA Custom Channel extensions.
+
+use crate::win_hid::{HidApi, HidDevice};
+
+pub const VIA_USAGE_PAGE: u16 = 0xFF60;
+pub const VIA_USAGE: u16 = 0x0061;
+pub const VIA_PACKET_SIZE: usize = 32;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum ViaCmd {
+    GetProtocolVersion = 0x01,
+    GetKeyboardValue = 0x02,
+    SetKeyboardValue = 0x03,
+    DynamicKeymapGetKeycode = 0x04,
+    DynamicKeymapSetKeycode = 0x05,
+    DynamicKeymapReset = 0x06,
+    CustomSetValue = 0x07,
+    CustomGetValue = 0x08,
+    CustomSave = 0x09,
+    EepromReset = 0x0B,
+    MacroGetCount = 0x0C,
+    MacroGetBufferSize = 0x0D,
+    MacroGetBuffer = 0x0E,
+    MacroSetBuffer = 0x0F,
+    MacroReset = 0x10,
+    DynamicKeymapGetLayerCount = 0x11,
+    DynamicKeymapGetBuffer = 0x12,
+    DynamicKeymapSetBuffer = 0x13,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QmkLightingKind {
+    None,
+    Backlight,
+    RgbLight,
+    RgbMatrix,
+}
+
+impl QmkLightingKind {
+    pub fn channel(&self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Backlight => 1,
+            Self::RgbLight => 2,
+            Self::RgbMatrix => 3,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "None / Unsupported",
+            Self::Backlight => "Single-Color Backlight",
+            Self::RgbLight => "QMK RGBLight (Underglow)",
+            Self::RgbMatrix => "QMK RGB Matrix (Per-Key)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutKey {
+    pub row: usize,
+    pub col: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct QmkLightingState {
+    pub kind: QmkLightingKind,
+    pub brightness: u8,
+    pub effect: u8,
+    pub speed: u8,
+    pub hue: u8,
+    pub sat: u8,
+}
+
+impl Default for QmkLightingState {
+    fn default() -> Self {
+        Self {
+            kind: QmkLightingKind::None,
+            brightness: 128,
+            effect: 1,
+            speed: 128,
+            hue: 128,
+            sat: 255,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QmkState {
+    pub connected: bool,
+    pub product_name: String,
+    pub manufacturer: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub protocol_version: u16,
+    pub layer_count: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub uptime_ms: u32,
+    pub layout_options: u32,
+    /// keymaps[layer][row][col]
+    pub keymaps: Vec<Vec<Vec<u16>>>,
+    /// Visual layout (either auto-generated from matrix or loaded from VIA JSON)
+    pub layout: Vec<LayoutKey>,
+    pub layout_name: String,
+    pub macro_count: usize,
+    pub macro_buffer_size: usize,
+    pub macros: Vec<String>,
+    pub lighting: QmkLightingState,
+    /// Live matrix state bits (true = currently pressed)
+    pub matrix_pressed: Vec<Vec<bool>>,
+    /// Whether keyboard responds to a QMK-HE VIA custom channel
+    pub he_custom_channel: Option<u8>,
+}
+
+impl Default for QmkState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            product_name: "No QMK / VIA Keyboard Detected".into(),
+            manufacturer: String::new(),
+            vid: 0,
+            pid: 0,
+            protocol_version: 0,
+            layer_count: 0,
+            rows: 0,
+            cols: 0,
+            uptime_ms: 0,
+            layout_options: 0,
+            keymaps: Vec::new(),
+            layout: Vec::new(),
+            layout_name: "Auto Matrix".into(),
+            macro_count: 0,
+            macro_buffer_size: 0,
+            macros: Vec::new(),
+            lighting: QmkLightingState::default(),
+            matrix_pressed: Vec::new(),
+            he_custom_channel: None,
+        }
+    }
+}
+
+pub struct QmkViaDriver {
+    device: Option<HidDevice>,
+    pub state: QmkState,
+}
+
+impl QmkViaDriver {
+    pub fn new() -> Self {
+        Self {
+            device: None,
+            state: QmkState::default(),
+        }
+    }
+
+    pub fn connect(&mut self, api: &HidApi) -> Result<bool, String> {
+        self.device = None;
+        self.state.connected = false;
+
+        let candidate = api
+            .device_list()
+            .find(|d| d.usage_page() == VIA_USAGE_PAGE && d.usage() == VIA_USAGE);
+
+        let Some(info) = candidate else {
+            self.state = QmkState::default();
+            return Ok(false);
+        };
+
+        let vid = info.vendor_id();
+        let pid = info.product_id();
+        let product = info
+            .product_string()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("QMK Keyboard ({vid:04X}:{pid:04X})"));
+        let manufacturer = info
+            .manufacturer_string()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        let dev = api
+            .open_path(info.path())
+            .map_err(|e| format!("Failed to open QMK VIA HID: {e}"))?;
+
+        self.device = Some(dev);
+        self.state.connected = true;
+        self.state.vid = vid;
+        self.state.pid = pid;
+        self.state.product_name = product;
+        self.state.manufacturer = manufacturer;
+
+        self.refresh_all()?;
+        Ok(true)
+    }
+
+    pub fn send_recv(&self, payload: &[u8]) -> Result<[u8; VIA_PACKET_SIZE], String> {
+        let dev = self
+            .device
+            .as_ref()
+            .ok_or_else(|| "QMK keyboard not connected".to_string())?;
+
+        let mut out = [0u8; VIA_PACKET_SIZE + 1];
+        out[0] = 0x00; // Report ID 0 for VIA Raw HID
+        let n = payload.len().min(VIA_PACKET_SIZE);
+        out[1..1 + n].copy_from_slice(&payload[..n]);
+
+        dev.write(&out)
+            .map_err(|e| format!("VIA write failed: {e}"))?;
+
+        let mut buf = [0u8; VIA_PACKET_SIZE + 1];
+        let r = dev
+            .read_timeout(&mut buf, 300)
+            .map_err(|e| format!("VIA read failed: {e}"))?;
+        if r == 0 {
+            return Err("VIA read timeout".into());
+        }
+        let mut resp = [0u8; VIA_PACKET_SIZE];
+        if r >= VIA_PACKET_SIZE {
+            resp.copy_from_slice(&buf[..VIA_PACKET_SIZE]);
+        } else {
+            resp[..r].copy_from_slice(&buf[..r]);
+        }
+        Ok(resp)
+    }
+
+    pub fn refresh_all(&mut self) -> Result<(), String> {
+        // 1. Protocol version
+        let proto = self.send_recv(&[ViaCmd::GetProtocolVersion as u8])?;
+        self.state.protocol_version = ((proto[1] as u16) << 8) | (proto[2] as u16);
+
+        // 2. Layer count
+        let lc = self.send_recv(&[ViaCmd::DynamicKeymapGetLayerCount as u8])?;
+        self.state.layer_count = (lc[1] as usize).clamp(1, 16);
+
+        // 3. Uptime & Layout options
+        if let Ok(up) = self.send_recv(&[ViaCmd::GetKeyboardValue as u8, 0x01]) {
+            self.state.uptime_ms = u32::from_be_bytes([up[2], up[3], up[4], up[5]]);
+        }
+        if let Ok(lo) = self.send_recv(&[ViaCmd::GetKeyboardValue as u8, 0x02]) {
+            self.state.layout_options = u32::from_be_bytes([lo[2], lo[3], lo[4], lo[5]]);
+        }
+
+        // 4. Auto-probe matrix dimensions if not set by JSON
+        if self.state.rows == 0 || self.state.cols == 0 {
+            self.probe_matrix_dimensions()?;
+        }
+
+        // 5. Read all layers
+        self.read_all_keymaps()?;
+
+        // 6. Build default visual layout if no VIA JSON was imported
+        if self.state.layout.is_empty() {
+            self.build_auto_layout();
+        }
+
+        // 7. Read Macros
+        if let Ok(mc) = self.send_recv(&[ViaCmd::MacroGetCount as u8]) {
+            self.state.macro_count = mc[1] as usize;
+        }
+        if let Ok(ms) = self.send_recv(&[ViaCmd::MacroGetBufferSize as u8]) {
+            self.state.macro_buffer_size = ((ms[1] as usize) << 8) | (ms[2] as usize);
+        }
+        let _ = self.read_macros();
+
+        // 8. Probe Lighting channel (RGBMatrix -> RGBLight -> Backlight)
+        self.probe_lighting();
+
+        // 9. Init matrix press state
+        self.state.matrix_pressed = vec![vec![false; self.state.cols]; self.state.rows];
+
+        Ok(())
+    }
+
+    fn probe_matrix_dimensions(&mut self) -> Result<(), String> {
+        // Fast probe: scan row 0 to find column width (stop after 2 trailing zeros past col 11),
+        // then check first 2 columns of rows 1..7 -> ~25 packets (~0.1s) instead of 144 packets!
+        let mut max_c = 1usize;
+        let mut trailing_zeros = 0usize;
+        for c in 0..18usize {
+            let resp = self.send_recv(&[ViaCmd::DynamicKeymapGetKeycode as u8, 0, 0, c as u8])?;
+            let kc = ((resp[4] as u16) << 8) | (resp[5] as u16);
+            if kc != 0 && kc != 0xFFFF {
+                max_c = c + 1;
+                trailing_zeros = 0;
+            } else {
+                trailing_zeros += 1;
+                if c >= 12 && trailing_zeros >= 2 {
+                    break;
+                }
+            }
+        }
+
+        let mut max_r = 1usize;
+        for r in 1..8usize {
+            let mut row_active = false;
+            for &c in &[0usize, 1, 2, 6] {
+                if c >= max_c {
+                    continue;
+                }
+                let resp = self.send_recv(&[ViaCmd::DynamicKeymapGetKeycode as u8, 0, r as u8, c as u8])?;
+                let kc = ((resp[4] as u16) << 8) | (resp[5] as u16);
+                if kc != 0 && kc != 0xFFFF {
+                    row_active = true;
+                    break;
+                }
+            }
+            if row_active {
+                max_r = r + 1;
+            } else if r >= 4 {
+                break;
+            }
+        }
+
+        self.state.rows = max_r.max(1);
+        self.state.cols = max_c.max(1);
+        Ok(())
+    }
+
+    pub fn read_all_keymaps(&mut self) -> Result<(), String> {
+        let layers = self.state.layer_count;
+        let rows = self.state.rows;
+        let cols = self.state.cols;
+        let total_bytes = layers * rows * cols * 2;
+
+        // Use fast VIA bulk buffer read (0x12) in 28-byte chunks
+        let mut raw = vec![0u8; total_bytes];
+        let mut offset = 0usize;
+        let mut bulk_ok = true;
+        while offset < total_bytes {
+            let chunk = (total_bytes - offset).min(28);
+            let resp = self.send_recv(&[
+                ViaCmd::DynamicKeymapGetBuffer as u8,
+                (offset >> 8) as u8,
+                (offset & 0xFF) as u8,
+                chunk as u8,
+            ]);
+            match resp {
+                Ok(r) if r[0] == ViaCmd::DynamicKeymapGetBuffer as u8 => {
+                    raw[offset..offset + chunk].copy_from_slice(&r[4..4 + chunk]);
+                    offset += chunk;
+                }
+                _ => {
+                    bulk_ok = false;
+                    break;
+                }
+            }
+        }
+
+        let mut keymaps = vec![vec![vec![0u16; cols]; rows]; layers];
+        if bulk_ok {
+            for l in 0..layers {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let idx = ((l * rows + r) * cols + c) * 2;
+                        keymaps[l][r][c] = ((raw[idx] as u16) << 8) | (raw[idx + 1] as u16);
+                    }
+                }
+            }
+        } else {
+            for l in 0..layers {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        if let Ok(resp) = self.send_recv(&[
+                            ViaCmd::DynamicKeymapGetKeycode as u8,
+                            l as u8,
+                            r as u8,
+                            c as u8,
+                        ]) {
+                            keymaps[l][r][c] = ((resp[4] as u16) << 8) | (resp[5] as u16);
+                        }
+                    }
+                }
+            }
+        }
+        self.state.keymaps = keymaps;
+        Ok(())
+    }
+
+    pub fn set_keycode(&mut self, layer: usize, row: usize, col: usize, kc: u16) -> Result<(), String> {
+        let resp = self.send_recv(&[
+            ViaCmd::DynamicKeymapSetKeycode as u8,
+            layer as u8,
+            row as u8,
+            col as u8,
+            (kc >> 8) as u8,
+            (kc & 0xFF) as u8,
+        ])?;
+        if resp[0] == 0xFF {
+            return Err("Keyboard rejected keycode write".into());
+        }
+        if layer < self.state.keymaps.len()
+            && row < self.state.keymaps[layer].len()
+            && col < self.state.keymaps[layer][row].len()
+        {
+            self.state.keymaps[layer][row][col] = kc;
+        }
+        Ok(())
+    }
+
+    fn build_auto_layout(&mut self) {
+        let mut keys = Vec::new();
+        let rows = self.state.rows;
+        let cols = self.state.cols;
+        // Special ergonomic 60% preset when matrix is 5x14 (like Salane Okayu!)
+        let is_60 = rows == 5 && cols == 14;
+        for r in 0..rows {
+            for c in 0..cols {
+                // Skip permanently-unused matrix holes on layer 0 & layer 1
+                let kc0 = self.state.keymaps.get(0).and_then(|l| l.get(r)).and_then(|row| row.get(c)).copied().unwrap_or(0);
+                let kc1 = self.state.keymaps.get(1).and_then(|l| l.get(r)).and_then(|row| row.get(c)).copied().unwrap_or(0);
+                if kc0 == 0 && kc1 == 0 {
+                    continue;
+                }
+                let (x, w) = if is_60 && r == 4 && c == 6 {
+                    // Spacebar centered visually
+                    (3.5, 6.25)
+                } else {
+                    (c as f32, 1.0)
+                };
+                keys.push(LayoutKey {
+                    row: r,
+                    col: c,
+                    x,
+                    y: r as f32,
+                    w,
+                    h: 1.0,
+                });
+            }
+        }
+        self.state.layout = keys;
+        self.state.layout_name = format!("Auto Matrix ({rows}x{cols})");
+    }
+
+    /// Parse a standard VIA v2/v3 keyboard JSON file (extracts `name`, `matrix`, and `layouts.keymap`).
+    pub fn load_via_json(&mut self, json_text: &str) -> Result<(), String> {
+        let v: serde_json::Value =
+            serde_json::from_str(json_text).map_err(|e| format!("Invalid JSON: {e}"))?;
+
+        if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+            self.state.layout_name = name.to_string();
+        }
+        if let Some(mat) = v.get("matrix") {
+            if let (Some(r), Some(c)) = (
+                mat.get("rows").and_then(|x| x.as_u64()),
+                mat.get("cols").and_then(|x| x.as_u64()),
+            ) {
+                self.state.rows = r as usize;
+                self.state.cols = c as usize;
+            }
+        }
+
+        let keymap = v
+            .get("layouts")
+            .and_then(|l| l.get("keymap"))
+            .and_then(|k| k.as_array())
+            .ok_or_else(|| "JSON missing layouts.keymap array".to_string())?;
+
+        let mut parsed = Vec::new();
+        let mut cur_y = 0.0f32;
+        for row_val in keymap {
+            let Some(arr) = row_val.as_array() else {
+                continue;
+            };
+            let mut cur_x = 0.0f32;
+            let mut next_w = 1.0f32;
+            let mut next_h = 1.0f32;
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(dx) = obj.get("x").and_then(|v| v.as_f64()) {
+                        cur_x += dx as f32;
+                    }
+                    if let Some(dy) = obj.get("y").and_then(|v| v.as_f64()) {
+                        cur_y += dy as f32;
+                    }
+                    if let Some(w) = obj.get("w").and_then(|v| v.as_f64()) {
+                        next_w = w as f32;
+                    }
+                    if let Some(h) = obj.get("h").and_then(|v| v.as_f64()) {
+                        next_h = h as f32;
+                    }
+                } else if let Some(s) = item.as_str() {
+                    // Format "row,col" optionally followed by "\n\n\noption,choice"
+                    let top = s.lines().next().unwrap_or("");
+                    let mut parts = top.split(',');
+                    if let (Some(rs), Some(cs)) = (parts.next(), parts.next()) {
+                        if let (Ok(row), Ok(col)) = (rs.trim().parse::<usize>(), cs.trim().parse::<usize>()) {
+                            // Only include first occurrence of (row, col) to avoid overlapping alt-layout keys
+                            if !parsed.iter().any(|k: &LayoutKey| k.row == row && k.col == col) {
+                                parsed.push(LayoutKey {
+                                    row,
+                                    col,
+                                    x: cur_x,
+                                    y: cur_y,
+                                    w: next_w,
+                                    h: next_h,
+                                });
+                            }
+                        }
+                    }
+                    cur_x += next_w;
+                    next_w = 1.0;
+                    next_h = 1.0;
+                }
+            }
+            cur_y += 1.0;
+        }
+
+        if parsed.is_empty() {
+            return Err("No valid matrix keys found in VIA JSON".into());
+        }
+        self.state.layout = parsed;
+        if self.state.connected {
+            self.read_all_keymaps()?;
+            self.state.matrix_pressed = vec![vec![false; self.state.cols]; self.state.rows];
+        }
+        Ok(())
+    }
+
+    // === QMK Lighting (Channel 1 Backlight / 2 RGBLight / 3 RGBMatrix) ===
+
+    fn probe_lighting(&mut self) {
+        self.state.lighting = QmkLightingState::default();
+        for kind in [QmkLightingKind::RgbMatrix, QmkLightingKind::RgbLight, QmkLightingKind::Backlight] {
+            let ch = kind.channel();
+            if let Ok(r) = self.send_recv(&[ViaCmd::CustomGetValue as u8, ch, 1]) {
+                if r[0] == ViaCmd::CustomGetValue as u8 {
+                    self.state.lighting.kind = kind;
+                    self.state.lighting.brightness = r[3];
+                    if let Ok(eff) = self.send_recv(&[ViaCmd::CustomGetValue as u8, ch, 2]) {
+                        if eff[0] == ViaCmd::CustomGetValue as u8 {
+                            self.state.lighting.effect = eff[3];
+                        }
+                    }
+                    if let Ok(spd) = self.send_recv(&[ViaCmd::CustomGetValue as u8, ch, 3]) {
+                        if spd[0] == ViaCmd::CustomGetValue as u8 {
+                            self.state.lighting.speed = spd[3];
+                        }
+                    }
+                    if let Ok(col) = self.send_recv(&[ViaCmd::CustomGetValue as u8, ch, 4]) {
+                        if col[0] == ViaCmd::CustomGetValue as u8 {
+                            self.state.lighting.hue = col[3];
+                            self.state.lighting.sat = col[4];
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn set_lighting_brightness(&mut self, val: u8) -> Result<(), String> {
+        let ch = self.state.lighting.kind.channel();
+        if ch == 0 { return Ok(()); }
+        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 1, val])?;
+        self.state.lighting.brightness = val;
+        Ok(())
+    }
+
+    pub fn set_lighting_effect(&mut self, val: u8) -> Result<(), String> {
+        let ch = self.state.lighting.kind.channel();
+        if ch == 0 { return Ok(()); }
+        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 2, val])?;
+        self.state.lighting.effect = val;
+        Ok(())
+    }
+
+    pub fn set_lighting_speed(&mut self, val: u8) -> Result<(), String> {
+        let ch = self.state.lighting.kind.channel();
+        if ch == 0 { return Ok(()); }
+        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 3, val])?;
+        self.state.lighting.speed = val;
+        Ok(())
+    }
+
+    pub fn set_lighting_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
+        let ch = self.state.lighting.kind.channel();
+        if ch == 0 { return Ok(()); }
+        self.send_recv(&[ViaCmd::CustomSetValue as u8, ch, 4, hue, sat])?;
+        self.state.lighting.hue = hue;
+        self.state.lighting.sat = sat;
+        Ok(())
+    }
+
+    pub fn save_lighting(&self) -> Result<(), String> {
+        let ch = self.state.lighting.kind.channel();
+        if ch == 0 { return Ok(()); }
+        self.send_recv(&[ViaCmd::CustomSave as u8, ch])?;
+        Ok(())
+    }
+
+    // === QMK VIA Macros ===
+
+    pub fn read_macros(&mut self) -> Result<(), String> {
+        let count = self.state.macro_count;
+        let buf_size = self.state.macro_buffer_size.min(4096);
+        if count == 0 || buf_size == 0 {
+            self.state.macros.clear();
+            return Ok(());
+        }
+        let mut raw = vec![0u8; buf_size];
+        let mut offset = 0usize;
+        // Stop early once we've collected `count` null terminators!
+        let mut null_seen = 0usize;
+        while offset < buf_size && null_seen < count {
+            let chunk = (buf_size - offset).min(28);
+            let resp = self.send_recv(&[
+                ViaCmd::MacroGetBuffer as u8,
+                (offset >> 8) as u8,
+                (offset & 0xFF) as u8,
+                chunk as u8,
+            ])?;
+            for i in 0..chunk {
+                let b = resp[4 + i];
+                raw[offset + i] = b;
+                if b == 0 {
+                    null_seen += 1;
+                }
+            }
+            offset += chunk;
+        }
+
+        let mut macros = Vec::with_capacity(count);
+        let mut start = 0usize;
+        for _ in 0..count {
+            let end = raw[start..].iter().position(|&b| b == 0).map(|p| start + p).unwrap_or(raw.len());
+            let s = String::from_utf8_lossy(&raw[start..end]).to_string();
+            macros.push(s);
+            start = (end + 1).min(raw.len());
+        }
+        self.state.macros = macros;
+        Ok(())
+    }
+
+    pub fn write_macros(&mut self) -> Result<(), String> {
+        let buf_size = self.state.macro_buffer_size;
+        if buf_size == 0 {
+            return Err("Keyboard has 0 macro buffer".into());
+        }
+        let mut raw = Vec::new();
+        for m in &self.state.macros {
+            raw.extend_from_slice(m.as_bytes());
+            raw.push(0);
+        }
+        if raw.len() > buf_size {
+            return Err(format!("Macros exceed EEPROM limit ({} / {} bytes)", raw.len(), buf_size));
+        }
+        // Write only the active bytes + trailing null
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk = (raw.len() - offset).min(28);
+            let mut pkt = vec![
+                ViaCmd::MacroSetBuffer as u8,
+                (offset >> 8) as u8,
+                (offset & 0xFF) as u8,
+                chunk as u8,
+            ];
+            pkt.extend_from_slice(&raw[offset..offset + chunk]);
+            self.send_recv(&pkt)?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    // === Live Switch Matrix Tester ===
+
+    pub fn poll_matrix_state(&mut self) -> Result<(), String> {
+        if self.device.is_none() || self.state.rows == 0 || self.state.cols == 0 {
+            return Ok(());
+        }
+        let resp = self.send_recv(&[ViaCmd::GetKeyboardValue as u8, 0x03])?;
+        if resp[0] != ViaCmd::GetKeyboardValue as u8 {
+            return Ok(());
+        }
+        let bytes_per_row = (self.state.cols + 7) / 8;
+        for r in 0..self.state.rows {
+            let row_off = 2 + r * bytes_per_row;
+            if row_off + bytes_per_row > resp.len() {
+                break;
+            }
+            for c in 0..self.state.cols {
+                // QMK VIA packs matrix row bits big-endian per row
+                let byte_idx = bytes_per_row - 1 - (c / 8);
+                let bit = c % 8;
+                let pressed = (resp[row_off + byte_idx] & (1 << bit)) != 0;
+                self.state.matrix_pressed[r][c] = pressed;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_layout_options(&mut self, opts: u32) -> Result<(), String> {
+        let b = opts.to_be_bytes();
+        self.send_recv(&[ViaCmd::SetKeyboardValue as u8, 0x02, b[0], b[1], b[2], b[3]])?;
+        self.state.layout_options = opts;
+        Ok(())
+    }
+
+    pub fn eeprom_reset(&mut self) -> Result<(), String> {
+        self.send_recv(&[ViaCmd::EepromReset as u8])?;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        self.refresh_all()
+    }
+
+    /// QMK-HE VIA Custom Channel helper: send custom value to a QMK Hall Effect firmware
+    pub fn send_he_custom_value(&self, channel: u8, value_id: u8, data: &[u8]) -> Result<[u8; VIA_PACKET_SIZE], String> {
+        let mut pkt = vec![ViaCmd::CustomSetValue as u8, channel, value_id];
+        pkt.extend_from_slice(data);
+        self.send_recv(&pkt)
+    }
+
+    pub fn save_he_custom_channel(&self, channel: u8) -> Result<(), String> {
+        self.send_recv(&[ViaCmd::CustomSave as u8, channel])?;
+        Ok(())
+    }
+}
