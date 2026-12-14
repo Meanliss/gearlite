@@ -31,7 +31,7 @@
 Vendor apps for gaming gear are often hundreds of megabytes, always running, and hard to read. GearLite does the same everyday jobs in a single small program:
 
 - **Light.** One 3.7 MB `.exe`, no installer required. Closing the window ends the GUI process completely; an optional tray icon keeps showing the mouse battery using about **2 MB** of memory.
-- **Easy to understand.** Every setting is one line with a plain name. The explanation sits behind a **?** instead of a wall of text. Changes are confirmed in a status bar at the bottom.
+- **Easy to understand.** Every setting has a plain name with a one-line explanation right under it, and the control beside it. Changes are confirmed in a status bar at the bottom.
 - **Safe.** Nothing is pre-selected for remapping, keymap changes can be undone, and anything destructive (factory reset, removing your only left click, clearing EEPROM) asks first.
 - **Accurate battery.** The battery percentage is computed exactly like VGN VHUB does it (voltage curve + smoothing), so the number matches the official app and doesn't jump around.
 - **Two languages.** English and Vietnamese, switchable at any time.
@@ -46,7 +46,7 @@ Supports **Compx/JmServe**, **BitMouse/NearLink**, **Holtek**, **HeChi**, and **
 |---|---|
 | **DPI** | Up to 8 levels shown as cards — click one to use it. Sensor-exact encoding for all 11 ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
 | **Polling rate** | 125 Hz – 8000 Hz (limited automatically to what the current connection supports). |
-| **Buttons** | Remap mouse buttons from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, keyboard / media shortcuts, profile and polling-rate switch, disable. |
+| **Buttons** | Click a button on a drawing of the mouse (or in the numbered list beside it) and pick its new job from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, keyboard / media shortcuts, profile and polling-rate switch, disable. |
 | **Macros** | Build onboard macros by typing text or picking keys; repeat-count, hold-to-repeat, or press-to-toggle modes; saved to the mouse. |
 | **Sensor & pro tuning** | Standard & Ultimate 11-level LOD (`0.7–1.7 mm`), Motion Sync, angle snapping, ripple control, 13K / 20K FPS competitive modes, sensor angle (`-30°..+30°`), debounce time, **Fast Trigger L/R**, **Scroll Bhop / Reverse / Debounce**, **Sensor Center Point V1/V2**, **Dynamic Sensitivity**, and **180° Turn-Around**. |
 | **Lighting** | DPI indicator LED, Receiver / 8K dongle LED modes & RGB, mouse accent / decoration LED. |
@@ -75,12 +75,12 @@ A pure Win32 tray icon (no OpenGL, ~2 MB private memory) that shows the mouse ba
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/mouse-buttons.png" alt="Button remapping"><p align="center"><sub><b>Buttons</b> — every function one click away</sub></p></td>
+    <td width="50%"><img src="docs/images/mouse-buttons.png" alt="Button remapping"><p align="center"><sub><b>Buttons</b> — click the button on the mouse, pick its job</sub></p></td>
     <td width="50%"><img src="docs/images/mouse-macro.png" alt="Macro editor"><p align="center"><sub><b>Macro editor</b> — type text, get key presses</sub></p></td>
   </tr>
   <tr>
-    <td><img src="docs/images/mouse-sensor.png" alt="Sensor settings"><p align="center"><sub><b>Sensor</b> — one line per setting, details behind “?”</sub></p></td>
-    <td><img src="docs/images/mouse-battery.png" alt="Battery"><p align="center"><sub><b>Battery</b> — VHUB-accurate percentage and charging state</sub></p></td>
+    <td><img src="docs/images/mouse-sensor.png" alt="Sensor settings"><p align="center"><sub><b>Sensor</b> — every setting explained in one line</sub></p></td>
+    <td><img src="docs/images/mouse-battery.png" alt="Power"><p align="center"><sub><b>Power</b> — VHUB-accurate battery, sleep and sensor power</sub></p></td>
   </tr>
   <tr>
     <td><img src="docs/images/keyboard-keymap.png" alt="Keymap editor"><p align="center"><sub><b>Keymap</b> — layers, search, undo</sub></p></td>
@@ -215,8 +215,10 @@ gearlite/
 
 GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, Wootility and the VGN / ATK web hubs:
 
-- **Devices first.** The sidebar lists your devices with a status dot and battery (⚡ while charging); each page starts with a compact header — icon, name, status chips, ⟳ reload and ⚙ device info.
-- **Visual primary controls.** DPI levels are cards, button functions are chips, the battery is drawn, Hall Effect travel is a live diagram.
+- **Devices first.** The sidebar lists your devices with a status dot and battery (a bolt while charging); each page starts with a compact header — icon, name, status (link and receiver type, battery, current DPI and polling rate), reload and device info.
+- **An instrument, not a web page.** Graphite surfaces separated by hairlines instead of boxes in boxes; Bahnschrift (Windows' DIN face) for names, numbers and section labels; every icon is drawn as vectors, no emoji; blue only marks what is on, selected or the main action.
+- **Visual primary controls.** DPI levels are cards lit in their LED color, buttons are picked on a drawing of the mouse and their functions are tiles, the battery is a ten-cell gauge, keys are drawn as keycaps, light color is chosen on hue and saturation ramps, Hall Effect travel is a millimetre ruler.
+- **Settings read like Windows 11.** Name and a short explanation on the left, the control on the right, level with the name — nothing hidden behind hover.
 - **Say when things are saved.** Mouse and keymap changes are written immediately; keyboard macros and lighting have an explicit *Save*; Hall Effect settings have *Apply* because they can’t be read back. Every write is confirmed in the status bar, failures are explained in plain words with the raw error under “details”.
 - **Never block the window.** Device scanning runs on a worker thread; the tray process does the background polling when the window is closed.
 

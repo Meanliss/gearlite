@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod he_view;
 pub mod i18n;
+pub mod icons;
 pub mod keyboard_view;
 pub mod mouse_view;
 pub mod widgets;
@@ -18,7 +19,7 @@ use crate::platform;
 use crate::win_hid::HidApi;
 
 use i18n::{Lang, tr};
-use widgets::{self as w, Feedback, ListItem, pal};
+use widgets::{self as w, Feedback, Icon, ListItem, pal};
 
 /// How often the mouse battery is read while the window is open (same as VHUB).
 const BATTERY_POLL: Duration = Duration::from_secs(5);
@@ -466,86 +467,95 @@ impl GearLiteApp {
         let mut scan = false;
         egui::SidePanel::left("nav")
             .resizable(false)
-            .exact_width(228.0)
+            .exact_width(236.0)
             .frame(
                 egui::Frame::new()
                     .fill(pal::SIDEBAR)
-                    .inner_margin(Margin { left: 10, right: 10, top: 18, bottom: 12 }),
+                    .inner_margin(Margin { left: 12, right: 12, top: 20, bottom: 14 }),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(w::strong("GearLite", 20.0));
+                    ui.add_space(6.0);
+                    w::brand_logo(ui, 28.0);
+                    ui.add_space(3.0);
+                    ui.label(w::display("GearLite", 21.0));
                     if self.demo {
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         egui::Frame::new()
-                            .fill(pal::CONTROL)
+                            .stroke(egui::Stroke::new(1.0_f32, pal::BORDER))
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(5, 1))
                             .show(ui, |ui| {
-                                ui.label(RichText::new("DEMO").size(10.0).color(pal::MUTED));
+                                ui.label(
+                                    RichText::new("DEMO")
+                                        .family(w::display_family())
+                                        .size(10.5)
+                                        .extra_letter_spacing(0.8)
+                                        .color(pal::MUTED),
+                                );
                             });
                     }
                 });
-                ui.add_space(16.0);
+                ui.add_space(26.0);
+
+                let scanning = self.scan_rx.is_some();
                 ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
                     ui.add_space(8.0);
-                    ui.label(w::small_muted(tr("DEVICES", "THIẾT BỊ")));
+                    ui.label(w::overline(tr("Devices", "Thiết bị")).size(11.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(2.0);
+                        if scanning {
+                            ui.add_space(5.0);
+                            ui.add(egui::Spinner::new().size(14.0).color(pal::MUTED))
+                                .on_hover_text(tr("Looking for devices…", "Đang tìm thiết bị…"));
+                        } else if w::icon_button_sized(
+                            ui,
+                            Icon::Refresh,
+                            tr(
+                                "Scan again for plugged-in mice and keyboards",
+                                "Quét lại chuột và bàn phím đang cắm vào máy",
+                            ),
+                            26.0,
+                        )
+                        .clicked()
+                        {
+                            scan = true;
+                        }
+                    });
                 });
+                ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 self.nav_device(ui, Page::Mouse);
                 self.nav_device(ui, Page::Keyboard);
                 if self.he_visible() {
                     self.nav_device(ui, Page::HallEffect);
                 }
-                ui.add_space(12.0);
-
-                let scanning = self.scan_rx.is_some();
-                ui.add_enabled_ui(!scanning, |ui| {
-                    let label = if scanning { tr("Scanning…", "Đang quét…") } else { tr("Scan for devices", "Quét lại thiết bị") };
-                    if ui
-                        .add_sized([ui.available_width(), 32.0], egui::Button::new(label))
-                        .on_hover_text(tr(
-                            "Look again for plugged-in mice and keyboards.",
-                            "Tìm lại chuột và bàn phím đang cắm vào máy.",
-                        ))
-                        .clicked()
-                    {
-                        scan = true;
-                    }
-                });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let half = (ui.available_width() - 4.0) * 0.5;
-                        let cur = self.prefs.lang();
-                        for (val, label) in [(Lang::Vi, "Tiếng Việt"), (Lang::En, "English")] {
-                            let selected = cur == val;
-                            let btn = egui::Button::new(
-                                RichText::new(label).color(if selected { egui::Color32::WHITE } else { pal::TEXT }),
-                            )
-                            .fill(if selected { pal::ACCENT } else { pal::CONTROL })
-                            .stroke(if selected { egui::Stroke::NONE } else { egui::Stroke::new(1.0_f32, pal::BORDER) })
-                            .min_size(egui::vec2(half, 30.0));
-                            if ui.add(btn).clicked() && !selected {
-                                self.set_lang(val);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let lang_w = 80.0;
+                        let item_w = ui.available_width() - lang_w - 6.0;
+                        ui.allocate_ui(egui::vec2(item_w, 38.0), |ui| {
+                            let item = ListItem {
+                                icon: Some(Icon::Gear),
+                                selected: self.page == Page::Settings,
+                                ..ListItem::new(tr("Settings", "Cài đặt"))
+                            };
+                            if w::list_item(ui, item).clicked() {
+                                self.go(Page::Settings);
                             }
+                        });
+                        let opts = [(Lang::Vi, "VI"), (Lang::En, "EN")];
+                        if let Some(l) = w::segmented(ui, Some(self.prefs.lang()), &opts) {
+                            self.set_lang(l);
                         }
                     });
+                    ui.add_space(6.0);
+                    let y = ui.cursor().bottom();
+                    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0_f32, pal::LINE));
                     ui.add_space(8.0);
-                    let item = ListItem {
-                        icon: Some("⚙"),
-                        title: tr("Settings", "Cài đặt"),
-                        subtitle: None,
-                        dot: None,
-                        badge: None,
-                        badge_color: None,
-                        selected: self.page == Page::Settings,
-                    };
-                    if w::list_item(ui, item).clicked() {
-                        self.go(Page::Settings);
-                    }
                 });
             });
         scan
@@ -568,10 +578,7 @@ impl GearLiteApp {
                 } else {
                     offline(scanning)
                 };
-                let badge = if st.connected && st.online {
-                    let (text, color) = mouse_view::battery_badge(st);
-                    Some((text, Some(color)))
-                } else if st.connected {
+                let badge = if st.connected && !st.online {
                     Some((tr("Asleep", "Đang ngủ").to_string(), Some(pal::WARN)))
                 } else {
                     None
@@ -595,15 +602,22 @@ impl GearLiteApp {
             }
             Page::Settings => return,
         };
-        let icon = if page == Page::Mouse { "🖱" } else { "⌨" };
+        let icon = match page {
+            Page::Mouse => Icon::Mouse,
+            Page::HallEffect => Icon::KeyboardHe,
+            _ => Icon::Keyboard,
+        };
+        let m = &self.mouse.state;
+        let battery = (page == Page::Mouse && m.connected && m.online).then(|| mouse_view::battery_badge(m));
         let item = ListItem {
             icon: Some(icon),
-            title,
             subtitle: Some(&sub),
             dot: Some(dot),
             badge: badge.as_ref().map(|b| b.0.as_str()),
             badge_color: badge.as_ref().and_then(|b| b.1),
+            battery,
             selected: self.page == page,
+            ..ListItem::new(title)
         };
         if w::list_item(ui, item).clicked() {
             self.go(page);
@@ -635,28 +649,34 @@ impl GearLiteApp {
             });
 
             w::section(ui, tr("When you close the window", "Khi đóng cửa sổ"), None, |ui| {
-                if ui
-                    .radio(
-                        self.prefs.close_to_tray,
-                        tr("Keep running in the system tray (recommended)", "Chạy tiếp trong khay hệ thống (khuyên dùng)"),
-                    )
-                    .clicked()
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if w::radio_row(
+                    ui,
+                    self.prefs.close_to_tray,
+                    tr("Keep running in the system tray (recommended)", "Chạy tiếp trong khay hệ thống (khuyên dùng)"),
+                    Some(tr(
+                        "The GearLite icon stays next to the clock. It shows the mouse battery and switches DPI quickly, and uses very little memory.",
+                        "Biểu tượng GearLite nằm cạnh đồng hồ: xem pin chuột, đổi DPI nhanh và dùng rất ít bộ nhớ.",
+                    )),
+                )
+                .clicked()
                 {
                     self.prefs.close_to_tray = true;
                 }
-                ui.indent("tray_hint", |ui| {
-                    ui.label(w::small_muted(tr(
-                        "The GearLite icon stays next to the clock. It shows the mouse battery and switches DPI quickly, and uses very little memory.",
-                        "Biểu tượng GearLite nằm cạnh đồng hồ: xem pin chuột, đổi DPI nhanh và dùng rất ít bộ nhớ.",
-                    )));
-                });
-                ui.add_space(4.0);
-                if ui
-                    .radio(!self.prefs.close_to_tray, tr("Quit GearLite completely", "Thoát hẳn GearLite"))
-                    .clicked()
+                if w::radio_row(
+                    ui,
+                    !self.prefs.close_to_tray,
+                    tr("Quit GearLite completely", "Thoát hẳn GearLite"),
+                    Some(tr(
+                        "Nothing keeps running; the battery isn't watched until you open GearLite again.",
+                        "Không còn gì chạy nền; pin không được theo dõi cho tới khi bạn mở lại GearLite.",
+                    )),
+                )
+                .clicked()
                 {
                     self.prefs.close_to_tray = false;
                 }
+                ui.spacing_mut().item_spacing.y = 8.0;
                 w::row_gap(ui);
                 let title = tr("Start with Windows", "Khởi động cùng Windows");
                 w::setting_row(

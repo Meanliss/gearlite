@@ -12,6 +12,7 @@ Writes:
     assets/logo.svg          vector master
     assets/gearlite.ico      16-256 px (Start menu shortcut icon)
     assets/icon32.rgba       32x32 raw RGBA, top-down (window and tray icon)
+    assets/icon64.rgba       64x64 raw RGBA, top-down (logo in the app's sidebar)
     docs/images/logo.png     256x256 (README)
 
 Sizes up to 48 px come from the hand-tuned pixel grids in SMALL (whole-pixel ring,
@@ -321,6 +322,7 @@ def main():
 
     write(os.path.join('assets', 'gearlite.ico'), ico_bytes([(s, images[s]) for s in sizes]))
     write(os.path.join('assets', 'icon32.rgba'), bytes(images[32]))
+    write(os.path.join('assets', 'icon64.rgba'), bytes(images[64]))
     write(os.path.join('docs', 'images', 'logo.png'), png_bytes(256, images[256]))
     write(os.path.join('assets', 'logo.svg'), svg_text(), 'w')
 

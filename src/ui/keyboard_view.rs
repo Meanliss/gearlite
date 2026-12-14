@@ -283,6 +283,7 @@ pub fn show(
             w::scanning_state(ui);
         } else if w::empty_state(
             ui,
+            w::Icon::Keyboard,
             tr("No keyboard found", "Chưa tìm thấy bàn phím"),
             tr(
                 "GearLite works with keyboards that support VIA (QMK firmware with VIA enabled).",
@@ -308,13 +309,16 @@ pub fn show(
     } else {
         format!("{} {}", d.state.manufacturer, d.state.product_name)
     };
-    let chips = [(pal::OK, format!("{} · USB", tr("Connected", "Đã kết nối")))];
+    let chips = [
+        w::Chip::icon(w::Icon::Cable, pal::OK, format!("{} · USB", tr("Connected", "Đã kết nối"))),
+        w::Chip::plain(tr("{n} layers", "{n} lớp").replace("{n}", &d.state.layer_count.max(1).to_string())),
+    ];
     let mut reload = false;
-    w::device_header(ui, "⌨", &title, &chips, |ui| {
-        if w::icon_button(ui, "⚙", tr("Device info, layout file, reset", "Thông tin thiết bị, file bố cục, khôi phục")).clicked() {
+    w::device_header(ui, w::Icon::Keyboard, &title, &chips, |ui| {
+        if w::icon_button(ui, w::Icon::Gear, tr("Device info, layout file, reset", "Thông tin thiết bị, file bố cục, khôi phục")).clicked() {
             s.show_device = true;
         }
-        reload = w::icon_button(ui, "⟳", tr("Read keymap and settings from the keyboard again", "Đọc lại sơ đồ phím và cài đặt từ bàn phím"))
+        reload = w::icon_button(ui, w::Icon::Refresh, tr("Read keymap and settings from the keyboard again", "Đọc lại sơ đồ phím và cài đặt từ bàn phím"))
             .clicked();
     });
     if reload {
@@ -453,7 +457,8 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                 format!("{} ({})", tr("Undo", "Hoàn tác"), s.undo.len())
             };
             if ui
-                .add_enabled(!s.undo.is_empty(), egui::Button::new(label))
+                .add_enabled_ui(!s.undo.is_empty(), |ui| w::icon_text_button(ui, w::Icon::Undo, &label))
+                .inner
                 .on_hover_text(tr("Put back the last key you changed (Ctrl+Z).", "Trả lại phím vừa đổi gần nhất (Ctrl+Z)."))
                 .clicked()
             {
@@ -497,9 +502,11 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
         ui.separator();
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            w::icon(ui, w::Icon::Search, 16.0, pal::MUTED);
             ui.add(
                 egui::TextEdit::singleline(&mut s.search)
                     .hint_text(tr("Search keys…", "Tìm phím…"))
+                    .margin(egui::Margin::symmetric(8, 5))
                     .desired_width(170.0),
             );
             if !s.search.is_empty()
@@ -556,7 +563,7 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                     }
                     let code = def.code;
                     let r = ui.add(btn).on_hover_ui(move |ui| {
-                        ui.label(format!("{}\n0x{:04X}", describe(code), code));
+                        w::tip_text(ui, &format!("{}\n0x{:04X}", describe(code), code));
                     });
                     if r.clicked() {
                         assign = Some(code);
@@ -661,10 +668,10 @@ fn draw_keyboard(
     let mut clicked = None;
 
     egui::Frame::new()
-        .fill(Color32::from_rgb(18, 20, 24))
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(1.0_f32, pal::BORDER))
-        .inner_margin(8.0)
+        .fill(pal::WELL)
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.0_f32, pal::LINE))
+        .inner_margin(10.0)
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("kb_board_h", tester))
@@ -708,39 +715,46 @@ fn draw_keyboard(
                             _ => (short_label(kc), false),
                         };
 
-                        let fill = if pressed {
-                            pal::OK
+                        // A keycap: darker skirt, lighter top face set back from the bottom edge.
+                        let hovered = !tester && resp.hovered();
+                        let (skirt, top) = if pressed {
+                            (Color32::from_rgb(28, 120, 80), pal::OK)
                         } else if is_sel {
-                            pal::ACCENT_DIM
-                        } else if !tester && resp.hovered() {
-                            Color32::from_rgb(56, 62, 74)
+                            (Color32::from_rgb(24, 44, 82), Color32::from_rgb(38, 66, 116))
                         } else if was_seen {
-                            Color32::from_rgb(30, 58, 44)
+                            (Color32::from_rgb(22, 46, 36), Color32::from_rgb(30, 64, 49))
+                        } else if hovered {
+                            (Color32::from_rgb(40, 43, 50), Color32::from_rgb(62, 66, 75))
                         } else if dim {
-                            Color32::from_rgb(30, 33, 40)
+                            (Color32::from_rgb(24, 26, 30), Color32::from_rgb(31, 33, 38))
                         } else {
-                            Color32::from_rgb(42, 46, 55)
+                            (Color32::from_rgb(31, 33, 38), Color32::from_rgb(45, 48, 55))
                         };
-                        let stroke = if is_sel {
-                            Stroke::new(2.0_f32, pal::ACCENT)
+                        painter.rect_filled(krect, CornerRadius::same(7), skirt);
+                        let face = Rect::from_min_max(
+                            krect.min + Vec2::new(2.5, 1.5),
+                            krect.max - Vec2::new(2.5, 4.5),
+                        );
+                        painter.rect_filled(face, CornerRadius::same(5), top);
+                        if is_sel {
+                            painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
                         } else if !tester && resp.has_focus() {
-                            Stroke::new(1.5_f32, pal::ACCENT)
-                        } else if pressed || was_seen {
-                            Stroke::new(1.5_f32, pal::OK)
-                        } else {
-                            Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 80))
-                        };
-                        painter.rect(krect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+                            painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
+                        } else if was_seen && !pressed {
+                            painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.0_f32, pal::OK.gamma_multiply(0.7)), StrokeKind::Inside);
+                        }
                         let text_col = if pressed {
-                            Color32::BLACK
+                            Color32::from_rgb(8, 30, 20)
                         } else if dim {
                             pal::FAINT
+                        } else if is_sel {
+                            Color32::WHITE
                         } else {
                             pal::TEXT
                         };
                         if !label.is_empty() {
-                            painter.with_clip_rect(krect.shrink(2.0)).text(
-                                krect.center(),
+                            painter.with_clip_rect(face.shrink(1.0)).text(
+                                face.center(),
                                 egui::Align2::CENTER_CENTER,
                                 label.as_ref(),
                                 egui::FontId::proportional(font_size),
@@ -750,7 +764,7 @@ fn draw_keyboard(
 
                         if !tester {
                             let resp = resp.on_hover_ui(move |ui| {
-                                ui.label(describe(kc));
+                                w::tip_text(ui, &describe(kc));
                             });
                             if resp.clicked() {
                                 clicked = Some((k.row, k.col));
@@ -838,7 +852,7 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                 .collect();
             egui::Grid::new("kb_macros").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (i, m) in d.state.macros.iter_mut().enumerate() {
-                    ui.label(w::strong(format!("M{i}"), 14.0));
+                    ui.label(w::display(format!("M{i}"), 15.0).color(pal::MUTED));
                     if raw_flags[i] {
                         ui.label(w::small_muted(tr(
                             "Contains key actions — edit this one in VIA.",
@@ -925,11 +939,12 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
     w::section(ui, &format!("{} · {}", tr("Lighting", "Đèn"), kind_label), None, |ui| {
         w::setting_row(ui, tr("Brightness", "Độ sáng"), None, |ui| {
             let mut v = l.brightness;
-            let r = ui.add(
-                egui::Slider::new(&mut v, 0..=255)
-                    .custom_formatter(|x, _| format!("{:.0}%", x / 255.0 * 100.0))
-                    .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|p| p / 100.0 * 255.0)),
-            );
+            let spec = w::SliderSpec {
+                fmt: Some(|x| format!("{:.0}%", x / 255.0 * 100.0)),
+                parse: Some(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|p| p / 100.0 * 255.0)),
+                ..Default::default()
+            };
+            let r = w::slider(ui, &mut v, 0..=255, spec);
             if v != l.brightness && (w::commit_now(&r) || throttle_ready) {
                 s.last_lighting_send = Some(Instant::now());
                 changed = Some(d.set_lighting_brightness(v));
@@ -973,7 +988,7 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
 
         w::setting_row(ui, tr("Effect speed", "Tốc độ hiệu ứng"), None, |ui| {
             let mut v = l.speed;
-            let r = ui.add(egui::Slider::new(&mut v, 0..=255).show_value(false));
+            let r = w::slider(ui, &mut v, 0..=255, w::SliderSpec { no_value: true, ..Default::default() });
             if v != l.speed && (w::commit_now(&r) || throttle_ready) {
                 s.last_lighting_send = Some(Instant::now());
                 changed = Some(d.set_lighting_speed(v));
@@ -989,11 +1004,30 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
                 1.0,
             ));
             w::swatch(ui, preview, false);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(90.0, 200.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(90.0, 220.0);
                 let (mut hue, mut sat) = (l.hue, l.sat);
-                let rh = ui.add(egui::Slider::new(&mut hue, 0..=255).text(tr("hue", "sắc màu")).show_value(false));
-                let rs = ui.add(egui::Slider::new(&mut sat, 0..=255).text(tr("saturation", "độ đậm")).show_value(false));
+                let hue_ramp = |f: f32| Color32::from(egui::ecolor::Hsva::new(f, 1.0, 1.0, 1.0));
+                let h0 = l.hue as f32 / 255.0;
+                let sat_ramp = move |f: f32| Color32::from(egui::ecolor::Hsva::new(h0, f, 1.0, 1.0));
+                let rh = ui
+                    .horizontal(|ui| {
+                        let spec = w::SliderSpec { no_value: true, gradient: Some(&hue_ramp), ..Default::default() };
+                        let r = w::slider(ui, &mut hue, 0..=255, spec);
+                        ui.label(w::small_muted(tr("hue", "sắc màu")));
+                        r
+                    })
+                    .inner;
+                let rs = ui
+                    .horizontal(|ui| {
+                        let spec = w::SliderSpec { no_value: true, gradient: Some(&sat_ramp), ..Default::default() };
+                        let r = w::slider(ui, &mut sat, 0..=255, spec);
+                        ui.label(w::small_muted(tr("saturation", "độ đậm")));
+                        r
+                    })
+                    .inner;
                 if (hue != l.hue || sat != l.sat) && (w::commit_now(&rh) || w::commit_now(&rs) || throttle_ready) {
                     s.last_lighting_send = Some(Instant::now());
                     changed = Some(d.set_lighting_color(hue, sat));
@@ -1216,7 +1250,7 @@ fn sub_heading(ui: &mut Ui, title: &str, info: Option<&str>) {
     ui.separator();
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(w::strong(title, 14.0));
+        ui.label(w::overline(title));
         if let Some(i) = info {
             w::info_icon(ui, i);
         }

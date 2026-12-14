@@ -105,6 +105,7 @@ pub fn show(
             w::scanning_state(ui);
         } else if w::empty_state(
             ui,
+            w::Icon::KeyboardHe,
             tr("No HE (magnetic switch) keyboard found", "Chưa tìm thấy bàn phím HE (phím từ)"),
             tr(
                 "Supported: VGN / Sparklink Hall Effect keyboards (Neon75 HE, Neon68, Flash68…), and QMK Hall Effect keyboards.",
@@ -143,7 +144,7 @@ pub fn show(
     } else {
         (pal::OK, tr("Applied", "Đã áp dụng").to_string())
     };
-    let chips = [(pal::OK, link), state_chip];
+    let chips: [w::Chip; 2] = [w::Chip::icon(w::Icon::Cable, pal::OK, link), state_chip.into()];
     let wide_header = ui.available_width() >= 720.0;
     let mut do_apply = false;
     let mut open_calibrate = false;
@@ -171,9 +172,9 @@ pub fn show(
         }
     };
     if wide_header {
-        w::device_header(ui, "⌨", &name, &chips, draw_actions);
+        w::device_header(ui, w::Icon::KeyboardHe, &name, &chips, draw_actions);
     } else {
-        w::device_header(ui, "⌨", &name, &chips, |_| {});
+        w::device_header(ui, w::Icon::KeyboardHe, &name, &chips, |_| {});
         ui.horizontal_wrapped(|ui| {
             draw_actions(ui);
         });
@@ -194,8 +195,9 @@ pub fn show(
     }
 
     egui::ScrollArea::vertical().id_salt("he").auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(w::muted(tr("Presets", "Mẫu có sẵn")));
+        ui.horizontal(|ui| {
+            ui.label(w::overline(tr("Presets", "Mẫu có sẵn")));
+            ui.add_space(4.0);
             for p in [Preset::Typing, Preset::Balanced, Preset::Gaming] {
                 if w::choice_chip(ui, p.matches(&s.profile), p.label()).on_hover_text(p.hint()).clicked() {
                     p.apply(&mut s.profile);
@@ -256,7 +258,8 @@ pub fn show(
 }
 
 fn mm_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
-    ui.add(egui::Slider::new(value, range).step_by(0.05).fixed_decimals(2).suffix(" mm"));
+    let spec = w::SliderSpec { step: 0.05, decimals: Some(2), suffix: " mm", ..Default::default() };
+    w::slider(ui, value, range, spec);
 }
 
 fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
@@ -331,69 +334,109 @@ fn settings_form(ui: &mut Ui, p: &mut HeProfileConfig, qmk: bool) {
 /// One key's travel from rest (left) to fully pressed (right): dead zones shaded,
 /// actuation point marked. Redrawn live as the sliders move.
 fn travel_diagram(ui: &mut Ui, p: &HeProfileConfig, qmk: bool) {
-    let height = if p.global_rt_enabled { 96.0 } else { 78.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let painter = ui.painter_at(rect);
-    let font = FontId::proportional(12.5);
-    let bar = Rect::from_min_max(
-        Pos2::new(rect.left() + 4.0, rect.top() + 30.0),
-        Pos2::new(rect.right() - 4.0, rect.top() + 48.0),
-    );
-    let x_of = |mm: f32| bar.left() + (mm / TRAVEL_MM).clamp(0.0, 1.0) * bar.width();
+    // A ruler of the 4 mm key travel: ticks every 0.1 mm, numbers every 1 mm, the actuation
+    // point as a marker, dead zones hatched, and the part that counts as "pressed" in accent.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 112.0), Sense::hover());
+    let painter = ui.painter_at(rect.expand(2.0));
+    let small = FontId::proportional(12.5);
+    let num_font = FontId::new(12.5, w::display_family());
+    let track = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.top() + 40.0), Pos2::new(rect.right() - 8.0, rect.top() + 50.0));
+    let x_of = |mm: f32| track.left() + (mm / TRAVEL_MM).clamp(0.0, 1.0) * track.width();
 
-    painter.rect_filled(bar, CornerRadius::same(4), pal::CONTROL);
-    // Pressed region past the actuation point (stops before bottom dead zone when shown).
+    painter.rect_filled(track, CornerRadius::same(3), pal::WELL);
     let x = x_of(p.global_actuation_mm);
-    let active_right = if qmk { bar.right() } else { x_of(TRAVEL_MM - p.bottom_deadzone_mm).max(x) };
+    let active_right = if qmk { track.right() } else { x_of(TRAVEL_MM - p.bottom_deadzone_mm).max(x) };
     painter.rect_filled(
-        Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(active_right, bar.bottom())),
-        CornerRadius::same(4),
-        pal::ACCENT.gamma_multiply(0.25),
+        Rect::from_min_max(Pos2::new(x, track.top()), Pos2::new(active_right, track.bottom())),
+        CornerRadius::same(2),
+        pal::ACCENT.gamma_multiply(0.45),
     );
-    if !qmk {
-        let shade = Color32::from_rgb(78, 82, 94);
-        if p.top_deadzone_mm > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_max(bar.min, Pos2::new(x_of(p.top_deadzone_mm), bar.bottom())),
-                CornerRadius::same(4),
-                shade,
-            );
+    let hatch = |r: Rect| {
+        if r.width() <= 0.5 {
+            return;
         }
-        if p.bottom_deadzone_mm > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(x_of(TRAVEL_MM - p.bottom_deadzone_mm), bar.top()), bar.max),
-                CornerRadius::same(4),
-                shade,
-            );
+        painter.rect_filled(r, CornerRadius::same(2), Color32::from_rgb(40, 42, 48));
+        let clip = painter.with_clip_rect(r);
+        let mut sx = r.left() - r.height();
+        while sx < r.right() {
+            clip.line_segment([Pos2::new(sx, r.bottom()), Pos2::new(sx + r.height(), r.top())], Stroke::new(1.0_f32, pal::FAINT));
+            sx += 5.0;
+        }
+    };
+    if !qmk {
+        hatch(Rect::from_min_max(track.min, Pos2::new(x_of(p.top_deadzone_mm), track.bottom())));
+        hatch(Rect::from_min_max(Pos2::new(x_of(TRAVEL_MM - p.bottom_deadzone_mm), track.top()), track.max));
+    }
+
+    // Ticks and millimetre numbers under the track.
+    for i in 0..=40 {
+        let mm = i as f32 * 0.1;
+        let tx = x_of(mm);
+        let (len, c) = if i % 10 == 0 {
+            (9.0, pal::MUTED)
+        } else if i % 5 == 0 {
+            (6.0, pal::FAINT)
+        } else {
+            (3.5, Color32::from_rgb(70, 73, 81))
+        };
+        painter.vline(tx, track.bottom() + 3.0..=track.bottom() + 3.0 + len, Stroke::new(1.0_f32, c));
+        if i % 10 == 0 {
+            let align = match i {
+                0 => egui::Align2::LEFT_TOP,
+                40 => egui::Align2::RIGHT_TOP,
+                _ => egui::Align2::CENTER_TOP,
+            };
+            let lx = match i {
+                0 => tx - 1.0,
+                40 => tx + 1.0,
+                _ => tx,
+            };
+            let text = if i == 40 { "4 mm".to_owned() } else { format!("{}", i / 10) };
+            painter.text(Pos2::new(lx, track.bottom() + 15.0), align, text, num_font.clone(), pal::MUTED);
         }
     }
-    painter.vline(x, bar.top() - 6.0..=bar.bottom() + 6.0, Stroke::new(2.5_f32, pal::ACCENT));
-    let label = format!("{} {:.2} mm", tr("Actuation", "Kích hoạt"), p.global_actuation_mm);
-    let align = if x > bar.center().x { egui::Align2::RIGHT_BOTTOM } else { egui::Align2::LEFT_BOTTOM };
-    painter.text(Pos2::new(x, bar.top() - 8.0), align, label, font.clone(), pal::TEXT);
 
-    painter.text(
-        Pos2::new(bar.left(), bar.bottom() + 6.0),
-        egui::Align2::LEFT_TOP,
-        tr("At rest · 0 mm", "Phím nhả · 0 mm"),
-        font.clone(),
-        pal::MUTED,
+    // Actuation marker: a line through the track with a value flag above it.
+    painter.vline(x, track.top() - 8.0..=track.bottom() + 2.0, Stroke::new(2.0_f32, pal::ACCENT));
+    painter.add(egui::Shape::convex_polygon(
+        vec![Pos2::new(x - 5.0, track.top() - 13.0), Pos2::new(x + 5.0, track.top() - 13.0), Pos2::new(x, track.top() - 6.0)],
+        pal::ACCENT,
+        Stroke::NONE,
+    ));
+    let flag = ui.fonts(|f| {
+        f.layout_no_wrap(
+            format!("{} {:.2} mm", tr("Actuation", "Kích hoạt"), p.global_actuation_mm),
+            FontId::new(14.0, w::display_family()),
+            pal::TEXT,
+        )
+    });
+    let fw = flag.size().x;
+    let fx = (x - fw * 0.5).clamp(rect.left(), rect.right() - fw);
+    painter.galley(Pos2::new(fx, rect.top() + 4.0), flag, pal::TEXT);
+
+    // Legend.
+    let ly = rect.bottom() - 16.0;
+    let mut lx = rect.left() + 8.0;
+    let mut legend = |swatch: &dyn Fn(Rect), text: &str| {
+        let r = Rect::from_min_size(Pos2::new(lx, ly - 5.0), vec2(16.0, 10.0));
+        swatch(r);
+        let g = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), small.clone(), pal::MUTED));
+        let w = g.size().x;
+        painter.galley(Pos2::new(lx + 22.0, ly - g.size().y * 0.5), g, pal::MUTED);
+        lx += 22.0 + w + 22.0;
+    };
+    legend(
+        &|r| {
+            painter.rect_filled(r, CornerRadius::same(2), pal::ACCENT.gamma_multiply(0.45));
+        },
+        tr("Counts as pressed", "Tính là đã nhấn"),
     );
-    painter.text(
-        Pos2::new(bar.right(), bar.bottom() + 6.0),
-        egui::Align2::RIGHT_TOP,
-        tr("Fully pressed · 4 mm", "Nhấn hết · 4 mm"),
-        font.clone(),
-        pal::MUTED,
-    );
+    if !qmk && (p.top_deadzone_mm > 0.0 || p.bottom_deadzone_mm > 0.0) {
+        legend(&|r| hatch(r), tr("Dead zone (ignored)", "Vùng bỏ qua"));
+    }
     if p.global_rt_enabled {
-        painter.text(
-            Pos2::new(bar.center().x, bar.bottom() + 24.0),
-            egui::Align2::CENTER_TOP,
-            format!("Rapid Trigger: ↓ {:.2} mm · ↑ {:.2} mm", p.global_rt_press_mm, p.global_rt_release_mm),
-            font,
-            pal::MUTED,
-        );
+        let text = format!("Rapid Trigger  ↓ {:.2}  ↑ {:.2} mm", p.global_rt_press_mm, p.global_rt_release_mm);
+        painter.text(Pos2::new(rect.right() - 8.0, ly), egui::Align2::RIGHT_CENTER, text, small, pal::MUTED);
     }
 }
 
