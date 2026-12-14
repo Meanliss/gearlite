@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" width="72" alt="GearLite logo">
+  <img src="docs/images/logo.png" width="96" alt="GearLite logo">
 </p>
 
 <h1 align="center">GearLite</h1>
@@ -176,9 +176,10 @@ The mouse reports a coarse firmware percentage, a charging flag and the cell vol
 gearlite/
 ├── Cargo.toml                  # Dependencies & size-optimised release profile
 ├── .cargo/config.toml          # Default target (x86_64-pc-windows-gnullvm) & lld linker
-├── assets/                     # Icons
-├── docs/images/                # README screenshots
+├── assets/                     # Logo (logo.svg) & icons
+├── docs/images/                # README logo & screenshots
 ├── scripts/
+│   ├── gen_logo.py             # Regenerates logo.svg, gearlite.ico, icon32.rgba & logo.png
 │   ├── lld_link.cmd / .py      # Linker wrapper (no MSVC required)
 │   └── install_windows.ps1     # Installs to %LOCALAPPDATA%\Programs\GearLite + Start menu
 └── src/
@@ -219,6 +220,8 @@ GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, W
 - **Say when things are saved.** Mouse and keymap changes are written immediately; keyboard macros and lighting have an explicit *Save*; Hall Effect settings have *Apply* because they can’t be read back. Every write is confirmed in the status bar, failures are explained in plain words with the raw error under “details”.
 - **Never block the window.** Device scanning runs on a worker thread; the tray process does the background polling when the window is closed.
 
+**Logo.** A “G” drawn as an aiming reticle and a DPI gauge at once: the ring is broken like a crosshair and the needle on its pivot is the bar of the G. Every icon size comes from one description in [`scripts/gen_logo.py`](scripts/gen_logo.py); sizes up to 48 px are fitted to whole pixels, and the 32 px window/tray icon is exactly twice the 16 px grid so it stays sharp when Windows shrinks it for the tray.
+
 ## Protocol notes
 
 <details>
@@ -251,6 +254,7 @@ GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, W
 cargo +stable-x86_64-pc-windows-gnu test --bin GearLite        # battery estimator tests
 cargo +stable-x86_64-pc-windows-gnu build                       # debug build
 .\target\x86_64-pc-windows-gnullvm\debug\GearLite.exe --tour shots --lang en   # regenerate screenshots
+python scripts\gen_logo.py                                      # regenerate the logo and icons (no extra packages)
 ```
 
 All user-facing text is written next to its translation as `tr("English", "Tiếng Việt")` (see [`src/ui/i18n.rs`](src/ui/i18n.rs)).

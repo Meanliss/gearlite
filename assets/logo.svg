@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>GearLite</title>
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="102.4" y2="307.2">
+      <stop offset="0" stop-color="#62A6FF"/>
+      <stop offset="1" stop-color="#3A62E8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8.96" y="8.96" width="238.08" height="238.08" rx="51.19" fill="url(#tile)"/>
+  <g fill="#FFFFFF">
+    <path d="M185.16 66.49 A83.97 83.97 0 0 0 137.47 44.57 L137.47 74.56 A54.27 54.27 0 0 1 164.14 87.51 Z M118.53 44.57 A83.97 83.97 0 0 0 44.57 118.53 L74.56 118.53 A54.27 54.27 0 0 1 118.53 74.56 Z M44.57 137.47 A83.97 83.97 0 0 0 118.53 211.43 L118.53 181.44 A54.27 54.27 0 0 1 74.56 137.47 Z M137.47 211.43 A83.97 83.97 0 0 0 208.13 153.09 L176.13 153.09 A54.27 54.27 0 0 1 137.47 181.44 Z" stroke="#FFFFFF" stroke-width="6.14" stroke-linejoin="round"/>
+    <path d="M128.59 115.21 L206.25 118.79 A9.22 9.22 0 0 1 206.25 137.21 L128.59 140.79 A12.8 12.8 0 1 1 128.59 115.21 Z"/>
+    <circle cx="128" cy="128" r="19.97"/>
+  </g>
+  <circle cx="128" cy="128" r="7.99" fill="url(#tile)"/>
+</svg>
