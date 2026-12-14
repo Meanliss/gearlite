@@ -6,7 +6,7 @@
 
 use crate::keyboard::qmk_via::{LayoutKey, QmkLightingKind, QmkLightingState, QmkViaDriver};
 use crate::keyboard::sparklink_he::SparklinkHeDriver;
-use crate::mouse::{MouseButtonFn, MouseMacro, MouseMacroStep, SensorType, VgnMouseDriver};
+use crate::mouse::{MacroRepeatMode, MouseButtonFn, MouseMacro, MouseMacroStep, MouseProtocol, SensorType, VgnMouseDriver};
 
 /// 60% ANSI board: per row, (keycode on layer 0, key width in units).
 const ROWS: [&[(u16, f32)]; 5] = [
@@ -46,18 +46,23 @@ pub fn fill(mouse: &mut VgnMouseDriver, qmk: &mut QmkViaDriver, he: &mut Sparkli
     let m = &mut mouse.state;
     m.connected = true;
     m.online = true;
-    m.product_name = "VGN Dragonfly F2 Master+".into();
-    m.vid = 0x3554;
-    m.pid = 0xFB56;
+    m.protocol = MouseProtocol::Compx;
+    m.is_dongle = true;
+    m.product_name = "ATK F1 Ultimate".into();
+    m.vid = 0x373B;
+    m.pid = 0x10B6;
+    m.cid = 2;
+    m.mid = 42;
     m.is_wired = false;
     m.max_report_rate = 8000;
-    m.sensor = SensorType::Paw3950;
+    m.sensor = SensorType::Paw3950Ultra;
     m.fw_device = "v1.07".into();
     m.fw_dongle = "v1.03".into();
     m.battery_level = 78;
     m.battery_raw_level = 80;
     m.battery_voltage_level = 79;
     m.battery_voltage_mv = 4016;
+    m.battery_has_voltage = true;
     m.battery_charging = true;
     m.radio_addr = [0x12, 0x34, 0x56];
     m.support_profiles = true;
@@ -65,18 +70,33 @@ pub fn fill(mouse: &mut VgnMouseDriver, qmk: &mut QmkViaDriver, he: &mut Sparkli
     m.report_rate_hz = 1000;
     m.max_dpi_stages = 4;
     m.current_dpi_stage = 1;
+    m.lod = 4; // 1.0 mm on PAW3950Ultra (0.7..1.7 mm)
     m.motion_sync = true;
-    m.debounce_ms = 4;
+    m.debounce_ms = 2;
     m.sleep_time_raw = 6;
+    m.sleep_time_secs = 60;
     m.fps_20k_supported = true;
     m.angle_tune_supported = true;
     m.long_range_supported = true;
-    m.buttons[4] = MouseButtonFn::Macro(1);
+    m.dongle_led.supported = true;
+    m.dongle_led.single_rgb = true;
+    m.dongle_led.mode = 1;
+    m.bhop.supported = true;
+    m.bhop.enabled = false;
+    m.bhop.time_ms = 100;
+    m.dpi_toggle_supported = true;
+    m.dpi_toggle_enabled = true;
+    m.buttons[4] = MouseButtonFn::Macro(4, MacroRepeatMode::Count(1));
     let mut steps = Vec::new();
     for c in [0x0A, 0x0A, 0x2C] {
         steps.extend(tap(c));
     }
-    m.macros[4] = MouseMacro { name: "gg".into(), steps, repeat_count: 1 };
+    m.macros[4] = MouseMacro {
+        name: "gg".into(),
+        steps,
+        repeat_count: 1,
+        repeat_mode: MacroRepeatMode::Count(1),
+    };
 
     let k = &mut qmk.state;
     k.connected = true;

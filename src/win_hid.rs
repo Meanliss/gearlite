@@ -10,9 +10,9 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetManufacturerString,
-    HidD_GetPreparsedData, HidD_GetProductString, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS,
-    HIDP_STATUS_SUCCESS,
+    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
+    HidD_GetManufacturerString, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature,
+    HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -34,6 +34,7 @@ pub struct HidDeviceInfo {
     pub usage: u16,
     pub input_report_len: usize,
     pub output_report_len: usize,
+    pub feature_report_len: usize,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
 }
@@ -175,6 +176,7 @@ impl HidApi {
                 let mut usage = 0u16;
                 let mut input_len = 0usize;
                 let mut output_len = 0usize;
+                let mut feature_len = 0usize;
 
                 let mut preparsed = 0isize;
                 if HidD_GetPreparsedData(handle, &mut preparsed) != 0 {
@@ -184,6 +186,7 @@ impl HidApi {
                         usage = caps.Usage;
                         input_len = caps.InputReportByteLength as usize;
                         output_len = caps.OutputReportByteLength as usize;
+                        feature_len = caps.FeatureReportByteLength as usize;
                     }
                     HidD_FreePreparsedData(preparsed);
                 }
@@ -210,6 +213,7 @@ impl HidApi {
                         usage,
                         input_report_len: input_len,
                         output_report_len: output_len,
+                        feature_report_len: feature_len,
                         manufacturer,
                         product,
                     });
@@ -245,13 +249,21 @@ impl HidApi {
 
             let mut input_len = info.map(|i| i.input_report_len).unwrap_or(65);
             let mut output_len = info.map(|i| i.output_report_len).unwrap_or(65);
-            if input_len == 0 || output_len == 0 {
+            let mut feature_len = info.map(|i| i.feature_report_len).unwrap_or(65);
+            if input_len == 0 || output_len == 0 || feature_len == 0 {
                 let mut preparsed = 0isize;
                 if HidD_GetPreparsedData(handle, &mut preparsed) != 0 {
                     let mut caps: HIDP_CAPS = std::mem::zeroed();
                     if HidP_GetCaps(preparsed, &mut caps) == HIDP_STATUS_SUCCESS {
-                        input_len = caps.InputReportByteLength as usize;
-                        output_len = caps.OutputReportByteLength as usize;
+                        if input_len == 0 {
+                            input_len = caps.InputReportByteLength as usize;
+                        }
+                        if output_len == 0 {
+                            output_len = caps.OutputReportByteLength as usize;
+                        }
+                        if feature_len == 0 {
+                            feature_len = caps.FeatureReportByteLength as usize;
+                        }
                     }
                     HidD_FreePreparsedData(preparsed);
                 }
@@ -277,6 +289,7 @@ impl HidApi {
                 write_event,
                 input_report_len: input_len.max(17),
                 output_report_len: output_len.max(17),
+                feature_report_len: feature_len,
             })
         }
     }
@@ -302,6 +315,7 @@ pub struct HidDevice {
     write_event: HANDLE,
     input_report_len: usize,
     output_report_len: usize,
+    feature_report_len: usize,
 }
 
 unsafe impl Send for HidDevice {}
@@ -430,5 +444,67 @@ impl HidDevice {
             out[..copy].copy_from_slice(&slice[..copy]);
             Ok(copy)
         }
+    }
+
+    /// Send a HID Feature Report (`data[0]` is the report ID, e.g. `0x00` or `0x02`).
+    pub fn set_feature(&self, data: &[u8]) -> Result<(), String> {
+        let total_len = self.feature_report_len.max(data.len());
+        let mut stack_buf = [0u8; 128];
+        let mut heap_buf = Vec::new();
+        let buf: &mut [u8] = if total_len <= stack_buf.len() {
+            &mut stack_buf[..total_len]
+        } else {
+            heap_buf.resize(total_len, 0);
+            &mut heap_buf
+        };
+        let copy_len = data.len().min(buf.len());
+        buf[..copy_len].copy_from_slice(&data[..copy_len]);
+
+        let ok = unsafe {
+            HidD_SetFeature(
+                self.handle,
+                buf.as_ptr() as *const core::ffi::c_void,
+                buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            Err(format!("HidD_SetFeature failed (Win32 error {})", unsafe { GetLastError() }))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Receive a HID Feature Report. `report_id` is written to byte 0 before querying;
+    /// returned bytes have the leading `report_id` stripped if it matches `report_id`.
+    pub fn get_feature(&self, report_id: u8, out: &mut [u8]) -> Result<usize, String> {
+        let total_len = self.feature_report_len.max(out.len() + 1).max(64);
+        let mut stack_buf = [0u8; 128];
+        let mut heap_buf = Vec::new();
+        let buf: &mut [u8] = if total_len <= stack_buf.len() {
+            &mut stack_buf[..total_len]
+        } else {
+            heap_buf.resize(total_len, 0);
+            &mut heap_buf
+        };
+        buf[0] = report_id;
+
+        let ok = unsafe {
+            HidD_GetFeature(
+                self.handle,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("HidD_GetFeature failed (Win32 error {})", unsafe { GetLastError() }));
+        }
+        let slice = if buf[0] == report_id && buf.len() > 1 {
+            &buf[1..]
+        } else {
+            &buf[..]
+        };
+        let copy = slice.len().min(out.len());
+        out[..copy].copy_from_slice(&slice[..copy]);
+        Ok(copy)
     }
 }

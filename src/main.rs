@@ -123,21 +123,24 @@ fn run_cli_probe() {
         }
     };
 
-    let mut m = mouse::VgnMouseDriver::new();
+    let mut m = mouse::MouseDriver::new();
     match m.connect(&api) {
         Ok(true) => {
             let s = &m.state;
             println!(
-                "[MOUSE] {} (VID {:04X} PID {:04X}) | {} | Sensor: {} | FW: {} | Bat: {}% shown, {}% firmware, {}% by voltage ({} mV, charging={}) | Rate: {} Hz | Stage {}/{} ({} DPI) | LOD={} | Debounce={}ms | 20K={} | MotionSync={}",
+                "[MOUSE] {} [{}] (VID {:04X} PID {:04X} CID/MID {},{}) | {} | Sensor: {} | FW: {} (dongle: {}) | Bat: {}%{} ({} mV, charging={}) | Rate: {} Hz | Stage {}/{} ({} DPI) | LOD={} | Debounce={}ms | MotionSync={} | Bhop={}",
                 s.product_name,
+                s.protocol.name(),
                 s.vid,
                 s.pid,
+                s.cid,
+                s.mid,
                 if s.is_wired { "Wired" } else { "2.4GHz" },
                 s.sensor.name(),
                 s.fw_device,
+                s.fw_dongle,
                 s.battery_level,
-                s.battery_raw_level,
-                s.battery_voltage_level,
+                if s.battery_has_voltage { format!(" [fw {}%, v {}%]", s.battery_raw_level, s.battery_voltage_level) } else { String::new() },
                 s.battery_voltage_mv,
                 s.battery_charging,
                 s.report_rate_hz,
@@ -146,8 +149,8 @@ fn run_cli_probe() {
                 s.dpis[s.current_dpi_stage as usize].x,
                 s.lod,
                 s.debounce_ms,
-                s.fps_20k,
                 s.motion_sync,
+                if s.bhop.supported { format!("{}({}ms)", s.bhop.enabled, s.bhop.time_ms) } else { "n/a".into() },
             );
         }
         Ok(false) => println!("[MOUSE] Not detected"),

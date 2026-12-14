@@ -5,8 +5,8 @@
 <h1 align="center">GearLite</h1>
 
 <p align="center">
-  A small, fast and easy-to-understand control panel for <b>VGN mice</b>, <b>QMK / VIA keyboards</b> and <b>Hall Effect keyboards</b>.<br>
-  One 3.7 MB executable · written in Rust · English &amp; Tiếng Việt
+  A small, fast and easy-to-understand control panel for <b>ATK / VGN / VXE mice</b>, <b>QMK / VIA keyboards</b> and <b>Hall Effect keyboards</b>.<br>
+  One standalone executable · written in Rust · English &amp; Tiếng Việt
 </p>
 
 <p align="center">
@@ -38,17 +38,20 @@ Vendor apps for gaming gear are often hundreds of megabytes, always running, and
 
 ## Features
 
-### 🖱 VGN / VXE mice (VHUB "JmServe" protocol)
+### 🖱 ATK / VGN / VXE mice (all 5 ATK HUB V3 protocols)
+
+Supports **Compx/JmServe**, **BitMouse/NearLink**, **Holtek**, **HeChi**, and **Waizowl** HID stacks (250+ CID/MID models and 320+ USB VID/PID entries, including wired mice and 1K/8K/Nano dongles):
 
 | | |
 |---|---|
-| **DPI** | Up to 8 levels shown as cards — click one to use it. One editor for the level in use, quick picks (400 – 6400), indicator light colour, optional separate X / Y. |
+| **DPI** | Up to 8 levels shown as cards — click one to use it. Sensor-exact encoding for all 11 ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
 | **Polling rate** | 125 Hz – 8000 Hz (limited automatically to what the current connection supports). |
-| **Buttons** | Remap the 6 buttons from a grid: mouse clicks, DPI functions, keyboard / media shortcuts, profile and polling-rate switch, disable. |
-| **Macros** | Build onboard macros by typing text or picking keys; shown as readable steps (“A”, “Hold Shift”), up to 70 steps, saved to the mouse. |
-| **Sensor** | Lift-off distance, Motion Sync, angle snapping, ripple control, 20 000 FPS mode, sensor angle tuning, debounce time. |
-| **Battery & power** | Charge, charging state and cell voltage; sensor power mode, competitive mode, sleep timer, long-range wireless. |
-| **Profiles** | Switch between the 4 onboard profiles. |
+| **Buttons** | Remap mouse buttons from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, keyboard / media shortcuts, profile and polling-rate switch, disable. |
+| **Macros** | Build onboard macros by typing text or picking keys; repeat-count, hold-to-repeat, or press-to-toggle modes; saved to the mouse. |
+| **Sensor & pro tuning** | Standard & Ultimate 11-level LOD (`0.7–1.7 mm`), Motion Sync, angle snapping, ripple control, 13K / 20K FPS competitive modes, sensor angle (`-30°..+30°`), debounce time, **Fast Trigger L/R**, **Scroll Bhop / Reverse / Debounce**, **Sensor Center Point V1/V2**, **Dynamic Sensitivity**, and **180° Turn-Around**. |
+| **Lighting** | DPI indicator LED, Receiver / 8K dongle LED modes & RGB, mouse accent / decoration LED. |
+| **Battery & power** | Charge, charging state, remaining time (NearLink) and cell voltage; sensor power mode, sleep timer, long-range wireless, wireless dongle pairing. |
+| **Profiles** | Switch between onboard profiles (up to 4). |
 | **Live updates** | Reacts to the mouse’s own status reports: charger plugged in or out, DPI button pressed, profile changed, mouse waking up. |
 
 ### ⌨ QMK / VIA keyboards
@@ -153,8 +156,12 @@ Copies the executable to `%LOCALAPPDATA%\Programs\GearLite`, adds a Start-menu s
 
 | Device | Status |
 |---|---|
+| ATK Compx mice (F1 / X1 / Z1 / A9 / U2 / R1 / Mad R / Fierce X / Blazing Sky / Dragonfly & 160+ CID/MID models, VID `0x373B` / `0x3554` / `0x391D`, `UP 0xFF02` & `0xFF04`) | Full protocol support (reverse-engineered from ATK HUB V3 `3.2.36`) |
+| ATK BitMouse / NearLink mice (ZERO, A9 Ultimate 3.0, Ghost Ultimate, F1 V3+, X1 2.0+, Flux 9, NK series, `UP 0xFF05`) | Full protocol support (80+ CID/MID models) |
+| ATK Holtek mice (X1 PAW3395, U2 Pro, A9 Pro, `UP 0xFF10` Feature Report) | Full protocol support |
+| ATK HeChi mice (A9 PRO MAX + 1K/8K dongles, `UP 0xFFA0`) | Full protocol support |
+| ATK Waizowl mice (Duckbill ELITE + 8K dongle-U, `PID 0x1282`/`0x1283` Feature Report ID 2) | Full protocol support |
 | VGN Dragonfly F2 Master / F2 Master+ (wired and 2.4 GHz receiver) | Developed and checked against an F2 Master+ |
-| Other VGN / VXE mice using the VHUB “JmServe” protocol (VID `0x3554`, `0x391D`) | Should work; sensors PAW3395 / PAW3950 / PAW3311 are detected |
 | QMK keyboards with VIA enabled (protocol v9 – v12) | Developed with a Salane Okayu (60 %) |
 | VGN / Sparklink Hall Effect keyboards | Experimental |
 | QMK Hall Effect firmwares with a VIA custom channel | Experimental — enable it under *Keyboard → ⚙* |
@@ -180,7 +187,14 @@ gearlite/
     ├── win_hid.rs              # Pure-Rust Win32 HID (SetupAPI + hid.dll + overlapped I/O)
     ├── tray_daemon.rs          # Native Win32 tray icon
     ├── mouse/
-    │   ├── mod.rs              # VGN JmServe HID protocol
+    │   ├── mod.rs              # Unified MouseDriver dispatcher + protocol unit tests
+    │   ├── types.rs            # Shared MouseState, button functions & ATK tuning structs
+    │   ├── catalog.rs          # ATK/VXE/VGN CID/MID & USB catalogs + 11 sensor DPI codecs
+    │   ├── compx.rs            # Compx / JmServe HID protocol (UP 0xFF02 & 0xFF04)
+    │   ├── bitmouse.rs         # BitMouse / NearLink HID protocol (UP 0xFF05)
+    │   ├── holtek.rs           # Holtek HID Feature Report protocol (UP 0xFF10)
+    │   ├── hechi.rs            # HeChi HID protocol (UP 0xFFA0)
+    │   ├── waizowl.rs          # Waizowl HID Feature Report protocol (PID 0x1282/0x1283)
     │   └── battery.rs          # VHUB-compatible battery estimator (+ tests)
     ├── keyboard/
     │   ├── keycodes.rs         # QMK/VIA keycode catalogue
@@ -208,14 +222,13 @@ GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, W
 ## Protocol notes
 
 <details>
-<summary><b>VGN mouse (JmServe)</b></summary>
+<summary><b>ATK / VGN / VXE mice (5 HID protocols)</b></summary>
 
-- Interface `VID 0x3554` (`PID 0xFB57` F2 Master+ wired, `0xFB56` 2.4 GHz receiver), `MI_01&Col05` (`UsagePage 0xFF02, Usage 0x0002`), report ID `0x08`, 16-byte payload.
-- Checksum: `pkt[15] = 85u8.wrapping_sub(sum(pkt[0..15])).wrapping_sub(8)`.
-- Single-byte EEPROM write (`cmd 0x07`) writes `[val, 85 - val]`.
-- `DeviceOnLine` (`0x03`): byte 5 = online, bytes 6–8 = 2.4 GHz radio address (reversed) — used as the key for the saved battery state, like VHUB’s `bat_<address>`.
-- `BatteryLevel` (`0x04`): byte 5 = firmware %, byte 6 = charging, bytes 7–8 = cell voltage in mV (big-endian).
-- `StatusChanged` (`0x0A`) is sent unprompted; byte 5 bits: `0x01` DPI stage, `0x02` polling rate, `0x04` profile / flash, `0x08` DPI light, `0x20` light, `0x40` battery.
+- **Compx / JmServe**: `VID 0x3554 / 0x373B / 0x391D`, `UsagePage 0xFF02` & `0xFF04`, `Usage 0x0002`, Report ID `0x08`, 16-byte payload. Checksum: `pkt[15] = 85u8.wrapping_sub(sum(pkt[0..15])).wrapping_sub(8)`. Supports `GetMouseCidMid` (`0x11`), EEPROM flash read/write (`0x07`/`0x08`), extended 6-byte PAW3955Master DPI (`6912..6959`), Dynamic Sensitivity (`6960..6983`), Sensor Center Point V1 (`6984`) & V2 (`6992`), Fast Trigger (`6988`), Bhop (`6`), 180° Turn-Around (`195`), pairing (`0x05`/`0x06`/`0x13`), and unsolicited `StatusChanged` (`0x0A`).
+- **BitMouse / NearLink**: `VID 0x373B`, `UsagePage 0xFF05`, `Usage 0x0001`, Report ID `0x08`, 63-byte payload (rx input reports omit leading checksum byte and shift by +1). Runtime feature bitmask (`cmd 177`), `target` routing (`0x01` dongle / `0x02` mouse), u16 X/Y DPI + BGR colors, 13K/20K FPS modes, Center Point V1/V2, Dynamic Sensitivity, Turn-Around, dongle RGB, pairing, and unsolicited events (`cmd 115`).
+- **Holtek**: `VID 0x373B`, `UsagePage 0xFF10`, `Usage 0x0001`, Feature Report ID `0` (ATK X1 PAW3395, U2 Pro, A9 Pro + 1K/8K/Nano dongles).
+- **HeChi**: `VID 0x373B`, `UsagePage 0xFFA0`, `Usage 0x0002`, Report ID `0x0B`, 63-byte payload (ATK A9 PRO MAX + 1K/8K dongles).
+- **Waizowl**: `VID 0x373B`, `PID 0x1282` / `0x1283`, `UsagePage 0xFF02`, `Usage 0x0002`, Feature Report ID `0x02`, 63-byte payload (ATK Duckbill ELITE + 8K dongle-U).
 </details>
 
 <details>
