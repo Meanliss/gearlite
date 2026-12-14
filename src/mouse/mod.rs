@@ -93,7 +93,12 @@ impl MouseDriver {
         self.state.connected = true;
         self.state.protocol = proto;
         self.state.is_dongle = is_dongle;
+        // A receiver means a wireless link by definition; a mouse that shows up under its
+        // own USB ID is on its cable.
         self.state.is_wired = !is_dongle;
+        if let Some(meta) = usb_meta.filter(|m| m.is_dongle) {
+            self.state.receiver_name = meta.name.to_string();
+        }
         self.state.vid = vid;
         self.state.pid = pid;
         self.state.product_name = product;

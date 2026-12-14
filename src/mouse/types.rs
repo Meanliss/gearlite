@@ -286,6 +286,8 @@ pub struct MouseState {
     pub online: bool,
     pub protocol: MouseProtocol,
     pub is_dongle: bool,
+    /// USB name of the receiver when connected through one (e.g. "ATK 8K Nano Dongle").
+    pub receiver_name: String,
     pub product_name: String,
     pub vid: u16,
     pub pid: u16,
@@ -390,6 +392,7 @@ impl Default for MouseState {
             online: false,
             protocol: MouseProtocol::Compx,
             is_dongle: false,
+            receiver_name: String::new(),
             product_name: "No Mouse Detected".into(),
             vid: 0,
             pid: 0,

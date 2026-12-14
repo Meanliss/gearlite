@@ -150,12 +150,16 @@ impl HoltekDriver {
     }
 
     pub fn refresh_all(&mut self, st: &mut MouseState) -> Result<(), String> {
-        // 1. Firmware & connection type
+        // 1. Firmware & connection type. ATK HUB knows three device types (0 = 1K receiver,
+        //    1 = 8K receiver, 2 = wired), but the 8K Nano receiver (PID 0x1178) answers with
+        //    another value; ATK HUB tells it apart by its USB ID ("receiver" filter). So a
+        //    device already known as a receiver stays wireless whatever the byte says.
         if let Ok(ver) = self.xfer(Cmd::GetFirmwareVersion, &[], true) {
             let v_str = format!("v{:X}.{:02X}", ver[2], ver[1]);
             match ver[3] {
                 0 => { st.is_wired = false; st.max_report_rate = 1000; st.fw_dongle = v_str; }
                 1 => { st.is_wired = false; st.max_report_rate = 8000; st.fw_dongle = v_str; }
+                _ if st.is_dongle => { st.is_wired = false; st.max_report_rate = 8000; st.fw_dongle = v_str; }
                 _ => { st.is_wired = true; st.max_report_rate = 1000; st.fw_device = v_str; }
             }
         }
