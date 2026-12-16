@@ -37,9 +37,10 @@ const STEP_SECS: u64 = 10;
 const TOP_OFF_SECS: u64 = 60;
 /// Consecutive firmware 100 % readings (while charging) before showing 100 %.
 const FULL_READINGS: u8 = 8;
-/// Longest gap between readings that is still replayed tick by tick. A longer gap (app
-/// closed, PC asleep, mouse asleep) is handled like VHUB handles a reconnect.
-const MAX_REPLAY_SECS: u64 = 60;
+/// Longest gap between readings that is replayed tick by tick. VHUB's timers keep running
+/// while the mouse is asleep or on its other connection, so an in-app gap is replayed too.
+/// Anything longer means the PC was probably asleep; then we resume from the saved value.
+const MAX_REPLAY_SECS: u64 = 6 * 3600;
 
 /// One answer to the `BatteryLevel` command.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +78,8 @@ impl BatteryEstimator {
     pub fn observe(&mut self, key: &str, r: BatteryReading, now: u64) -> u8 {
         let fresh = self.key.as_deref() != Some(key)
             || now < self.last_reading
-            || now - self.last_reading > MAX_REPLAY_SECS;
+            || now - self.last_reading > MAX_REPLAY_SECS
+            || self.someone_else_saved_later(key);
         if fresh {
             self.start(key, r, now);
         } else {
@@ -97,16 +99,25 @@ impl BatteryEstimator {
         self.estimate.round().clamp(0.0, 100.0) as u8
     }
 
+    /// True when the tray / window process or VHUB itself saved a newer value for this mouse
+    /// than our last one: they kept tracking it while we didn't, so continue from theirs.
+    fn someone_else_saved_later(&self, key: &str) -> bool {
+        let Some((_, ours)) = self.saved else { return false };
+        latest_record(key).is_some_and(|(_, time)| time > ours)
+    }
+
     /// VHUB `batteryHandleInit`.
     fn start(&mut self, key: &str, r: BatteryReading, now: u64) {
-        let saved = load(key);
-        *self = Self { key: Some(key.to_owned()), saved, ..Self::default() };
+        // VHUB keeps these two in module-level variables, so they survive a reconnect.
+        let (low_battery, full_count) = (self.low_battery, self.full_count);
+        let seed = latest_record(key);
+        *self = Self { key: Some(key.to_owned()), low_battery, full_count, ..Self::default() };
         self.charging = r.charging;
         self.estimate = estimate(r);
-        let (last_level, elapsed) = match saved {
+        let (last_level, elapsed) = match seed {
             // Treat timestamps far in the future (e.g. clock step or corrupt file) as stale.
-            Some((level, time)) if time > now.saturating_add(60) => (level as f32, 2000),
-            Some((level, time)) => (level as f32, now.saturating_sub(time).min(i64::MAX as u64) as i64),
+            Some((level, time)) if time > now.saturating_add(60) => (level, 2000),
+            Some((level, time)) => (level, now.saturating_sub(time).min(i64::MAX as u64) as i64),
             None => (0.0, 2000),
         };
         self.shown = resume(last_level, self.estimate, elapsed);
@@ -190,20 +201,14 @@ impl BatteryEstimator {
         self.persist(now);
     }
 
-    /// Remember the shown value. Written when it changes, and at least every 30 s so the
-    /// timestamp stays close to the truth for the next launch.
+    /// Remember the shown value after every reading, as VHUB does: the timestamp decides how
+    /// far the value may move when tracking resumes later.
     fn persist(&mut self, now: u64) {
         let level = self.shown.round() as i32;
-        let due = match self.saved {
-            Some((l, t)) => l != level || now.saturating_sub(t) >= 30,
-            None => true,
-        };
-        if due {
-            if let Some(key) = &self.key {
-                save(key, level, now);
-            }
-            self.saved = Some((level, now));
+        if let Some(key) = &self.key {
+            save(key, level, now);
         }
+        self.saved = Some((level, now));
     }
 }
 
@@ -275,6 +280,15 @@ fn path(key: &str) -> Option<PathBuf> {
     Some(PathBuf::from(base).join("GearLite").join("battery").join(format!("{safe}.txt")))
 }
 
+/// Newest saved value for this mouse from GearLite (window or tray) or VGN VHUB.
+fn latest_record(key: &str) -> Option<(f32, u64)> {
+    let ours = load(key).map(|(level, time)| (level as f32, time));
+    match (ours, load_vhub(key)) {
+        (Some(a), Some(b)) => Some(if b.1 > a.1 { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
 fn load(key: &str) -> Option<(i32, u64)> {
     let text = std::fs::read_to_string(path(key)?).ok()?;
     let mut it = text.split_whitespace();
@@ -308,6 +322,71 @@ fn save(key: &str, level: i32, time: u64) {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// VGN VHUB's own record (read-only): localStorage key `bat_<radio address>` holding
+// `{"level":<number>,"time":<unix seconds>}`, stored by Chromium in a LevelDB folder.
+// Reading it lets GearLite continue from VHUB's number when VHUB was used more recently.
+// ---------------------------------------------------------------------------------------
+
+fn vhub_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let base = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(base).join("VGN VHUB").join("Local Storage").join("leveldb"))
+}
+
+fn load_vhub(key: &str) -> Option<(f32, u64)> {
+    let needle = format!("bat_{key}");
+    let mut best: Option<(f32, u64)> = None;
+    for entry in std::fs::read_dir(vhub_dir()?).ok()?.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "log" && ext != "ldb" {
+            continue;
+        }
+        // VHUB keeps the log open; std opens with read/write sharing, so this doesn't block it.
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        for rec in vhub_records(&bytes, needle.as_bytes()) {
+            if best.is_none_or(|b| rec.1 > b.1) {
+                best = Some(rec);
+            }
+        }
+    }
+    best
+}
+
+/// Every `bat_<addr>` record in raw LevelDB bytes, as (level, time).
+fn vhub_records(bytes: &[u8], needle: &[u8]) -> Vec<(f32, u64)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = find(&bytes[from..], needle) {
+        let start = from + pos + needle.len();
+        let window = &bytes[start..(start + 64).min(bytes.len())];
+        if let Some(rec) = parse_vhub_value(window) {
+            out.push(rec);
+        }
+        from = start;
+    }
+    out
+}
+
+fn parse_vhub_value(w: &[u8]) -> Option<(f32, u64)> {
+    let rest = &w[find(w, b"{\"level\":")? + 9..];
+    let comma = rest.iter().position(|&b| b == b',')?;
+    let level: f32 = std::str::from_utf8(&rest[..comma]).ok()?.parse().ok()?;
+    let rest = &rest[comma..];
+    let digits = &rest[find(rest, b"\"time\":")? + 7..];
+    let end = digits.iter().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+    let time: u64 = std::str::from_utf8(&digits[..end]).ok()?.parse().ok()?;
+    // VHUB reads it back with parseInt, i.e. truncated.
+    Some((level.trunc().clamp(0.0, 100.0), time))
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -382,6 +461,36 @@ mod tests {
         b.saved = Some((30, 0));
         b.apply(reading(14, false, 3600), 0);
         assert_eq!(b.shown_level(), 15);
+    }
+
+    #[test]
+    fn reads_vhub_records_and_truncates_like_parse_int() {
+        let mut bytes = b"\x00\x01_file://\x00\x01bat_32861d\x01".to_vec();
+        bytes.extend_from_slice(br#"{"level":68.56,"time":1797150340}"#);
+        bytes.extend_from_slice(b"junk\x00bat_32861d\x01");
+        bytes.extend_from_slice(br#"{"level":40,"time":1797430303}"#);
+        bytes.extend_from_slice(b"bat_ffffff\x01");
+        bytes.extend_from_slice(br#"{"level":99,"time":1797999999}"#);
+        let recs = vhub_records(&bytes, b"bat_32861d");
+        assert_eq!(recs, vec![(68.0, 1797150340), (40.0, 1797430303)]);
+    }
+
+    #[test]
+    fn offline_gap_is_replayed_not_restarted() {
+        // VHUB keeps its state and timers while the mouse is away; so do we.
+        let mut b = BatteryEstimator::default();
+        assert_eq!(b.observe("m1", reading(80, false, 4000), 1000), 75);
+        // Ten minutes later the mouse is back with a much lower voltage reading.
+        assert_eq!(b.observe("m1", reading(50, false, 3800), 1600), 75);
+        assert_eq!(b.observe("m1", reading(50, false, 3800), 1610), 74);
+    }
+
+    #[test]
+    fn low_battery_flag_survives_a_restart() {
+        let mut b = BatteryEstimator::default();
+        b.observe("m1", reading(14, false, 3600), 1000); // snaps to 15 once
+        b.observe("m1", reading(14, false, 3600), 100); // clock went back: restart
+        assert!(b.low_battery);
     }
 
     #[test]

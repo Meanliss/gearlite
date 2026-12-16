@@ -21,7 +21,7 @@ pub use types::{
     status, MacroRepeatMode, MouseButtonFn, MouseMacro, MouseMacroStep, MouseState,
 };
 
-use crate::win_hid::HidApi;
+use crate::win_hid::{HidApi, HidDeviceInfo};
 use battery::BatteryEstimator;
 use bitmouse::BitMouseDriver;
 use compx::CompxDriver;
@@ -45,6 +45,27 @@ pub struct MouseDriver {
     pub battery_model: BatteryEstimator,
 }
 
+/// Every supported mouse interface plugged in right now, cable before receiver.
+///
+/// A mouse with a 2.4 GHz receiver shows up twice while its cable is plugged in: once under
+/// its own USB ID (the cable) and once behind the receiver, which then reports the mouse as
+/// offline. VHUB lists these as two separate devices; GearLite picks the one that answers.
+fn candidates(api: &HidApi) -> Vec<(&HidDeviceInfo, MouseProtocol, bool)> {
+    let mut list: Vec<_> = api
+        .device_list()
+        .filter_map(|info| {
+            let proto = catalog::detect_protocol(info)?;
+            let is_dongle = catalog::lookup_usb(info.vendor_id(), info.product_id(), info.usage_page())
+                .map(|m| m.is_dongle)
+                .unwrap_or(false);
+            Some((info, proto, is_dongle))
+        })
+        .collect();
+    // Stable sort: keeps enumeration order inside each group.
+    list.sort_by_key(|c| c.2);
+    list
+}
+
 /// Compatibility alias for callers using the original GearLite name.
 pub type VgnMouseDriver = MouseDriver;
 
@@ -61,17 +82,59 @@ impl MouseDriver {
         self.backend = Backend::None;
         self.state = MouseState::default();
 
-        // Find the first matching VGN / VXE / ATK mouse HID interface.
-        let mut chosen = None;
-        for info in api.device_list() {
-            if let Some(proto) = catalog::detect_protocol(info) {
-                chosen = Some((info, proto));
-                break;
+        let list = candidates(api);
+        if list.is_empty() {
+            return Ok(false);
+        }
+        // Use the first interface whose mouse answers. Only Compx (VGN / VXE JmServe) has a
+        // cheap "is the mouse there?" query; other protocols keep the first match.
+        let mut last_err = None;
+        for &(info, proto, _) in &list {
+            if let Err(e) = self.open_info(api, info, proto) {
+                last_err = Some(e);
+                continue;
+            }
+            if proto != MouseProtocol::Compx || list.len() == 1 {
+                return Ok(true);
+            }
+            if matches!(self.probe_online(), Ok(true)) {
+                return Ok(true);
             }
         }
-        let Some((info, proto)) = chosen else {
-            return Ok(false);
-        };
+        // Nobody answered (e.g. the mouse is asleep): wait on the first interface that opens,
+        // normally the receiver, and wake up when the mouse does.
+        for &(info, proto, _) in &list {
+            match self.open_info(api, info, proto) {
+                Ok(()) => return Ok(true),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "No usable mouse interface".into()))
+    }
+
+    /// True when another USB device of a supported mouse is plugged in — for example the
+    /// cable was just connected while GearLite talks to the receiver. Compared by VID/PID so
+    /// that several HID collections of the same receiver don't count as "another one".
+    pub fn other_interface_present(&self, api: &HidApi) -> bool {
+        let current = (self.state.vid, self.state.pid);
+        candidates(api)
+            .iter()
+            .any(|(info, _, _)| (info.vendor_id(), info.product_id()) != current)
+    }
+
+    /// True when any supported mouse interface is plugged in.
+    pub fn any_present(api: &HidApi) -> bool {
+        !candidates(api).is_empty()
+    }
+
+    /// Whether the interface in use is a 2.4 GHz receiver.
+    pub fn on_receiver(&self) -> bool {
+        self.state.is_dongle
+    }
+
+    fn open_info(&mut self, api: &HidApi, info: &HidDeviceInfo, proto: MouseProtocol) -> Result<(), String> {
+        self.backend = Backend::None;
+        self.state = MouseState::default();
 
         let vid = info.vendor_id();
         let pid = info.product_id();
@@ -114,8 +177,7 @@ impl MouseDriver {
             MouseProtocol::HeChi => Backend::HeChi(HeChiDriver::new(dev)),
             MouseProtocol::Waizowl => Backend::Waizowl(WaizowlDriver::new(dev)),
         };
-
-        Ok(true)
+        Ok(())
     }
 
     pub fn disconnect(&mut self) {

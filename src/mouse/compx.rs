@@ -264,9 +264,9 @@ impl CompxDriver {
         }
         st.online = online_resp[5] == 1;
         st.radio_addr = [online_resp[8], online_resp[7], online_resp[6]];
-        if !st.online {
-            bat.reset();
-        }
+        // Like VHUB, keep the battery smoothing state while the mouse is asleep or on its
+        // other connection; it continues from there when the mouse answers again.
+        let _ = bat;
         Ok(st.online)
     }
 

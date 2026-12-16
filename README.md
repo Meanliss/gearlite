@@ -168,7 +168,11 @@ Copies the executable to `%LOCALAPPDATA%\Programs\GearLite`, adds a Start-menu s
 
 ## How the battery percentage works
 
-The mouse reports a coarse firmware percentage, a charging flag and the cell voltage. Like VGN VHUB, GearLite shows neither raw value directly. It converts the voltage with a Li-ion table (3050 – 4110 mV in 5 % steps), then smooths it: at most 1 % every 10 seconds, only downward on battery, only upward while charging (and only when the voltage reading is more than 10 % ahead, because charging inflates it), +1 % per minute from 85 %, and 100 % only after the mouse reports “full” eight times in a row. The last value is remembered per mouse so reopening the app doesn’t make the number jump. See [`src/mouse/battery.rs`](src/mouse/battery.rs) — the logic is unit-tested.
+The mouse reports a coarse firmware percentage, a charging flag and the cell voltage. Like VGN VHUB, GearLite shows neither raw value directly. It converts the voltage with a Li-ion table (3050 – 4110 mV in 5 % steps), then smooths it: at most 1 % every 10 seconds, only downward on battery, only upward while charging (and only when the voltage reading is more than 10 % ahead, because charging inflates it), +1 % per minute from 85 %, and 100 % only after the mouse reports “full” eight times in a row. The last value is remembered per mouse (keyed by its 2.4 GHz radio address, like VHUB) so reopening the app doesn’t make the number jump, and GearLite continues from whichever is newer — its own record or VHUB’s `bat_<address>` entry (read-only) — so the two apps agree when you switch between them. The smoothing keeps running while the mouse is asleep or moving between its cable and its receiver, exactly as VHUB’s timers do.
+
+Plugging the charging cable into a wireless mouse moves it from the receiver to the cable (a different USB device), and pulling it out moves it back. GearLite follows the mouse automatically, keeping the battery state, instead of getting stuck on the receiver that now reports “offline”.
+
+Note that while charging, the voltage reads higher than the real charge, so any VHUB-style percentage (GearLite’s or VHUB’s) is only a smoothed estimate; *Battery → ?* shows the raw firmware and voltage values next to it. See [`src/mouse/battery.rs`](src/mouse/battery.rs) — the logic is unit-tested.
 
 ## Project structure
 

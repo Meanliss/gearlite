@@ -91,6 +91,12 @@ pub struct GearLiteApp {
     qmk: QmkViaDriver,
     sparklink: SparklinkHeDriver,
     scan_rx: Option<Receiver<ScanResult>>,
+    /// Mouse-only reconnect in progress (cable plugged in / pulled out), and whether the
+    /// mouse was on its receiver before (`None`: there was no mouse).
+    relink_rx: Option<(Receiver<(VgnMouseDriver, Option<String>)>, Option<bool>)>,
+    want_relink: bool,
+    /// The mouse went away during this session: watch for it to come back.
+    mouse_lost: bool,
     demo: bool,
 
     page: Page,
@@ -142,6 +148,9 @@ impl GearLiteApp {
             qmk: QmkViaDriver::new(),
             sparklink: SparklinkHeDriver::new(),
             scan_rx: None,
+            relink_rx: None,
+            want_relink: false,
+            mouse_lost: false,
             demo,
             page: Page::Mouse,
             user_picked_page: false,
@@ -198,16 +207,20 @@ impl GearLiteApp {
         if self.scan_rx.is_some() {
             return;
         }
-        // Close the old handles before the same devices are opened again.
+        // Close the old handles before the same devices are opened again, but keep the
+        // battery smoothing so a rescan doesn't make the percentage jump.
+        let battery_model = std::mem::take(&mut self.mouse.battery_model);
         self.mouse = VgnMouseDriver::new();
         self.qmk = QmkViaDriver::new();
         self.sparklink = SparklinkHeDriver::new();
+        self.relink_rx = None;
 
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let hid = HidApi::new().ok();
             let mut mouse = VgnMouseDriver::new();
+            mouse.battery_model = battery_model;
             let mut qmk = QmkViaDriver::new();
             let mut sparklink = SparklinkHeDriver::new();
             let mut errors = Vec::new();
@@ -231,6 +244,65 @@ impl GearLiteApp {
         self.scan_rx = Some(rx);
     }
 
+    /// Reconnect only the mouse, on whichever interface answers now. Plugging the cable in
+    /// moves a wireless mouse off its receiver (which then reports it offline), and pulling
+    /// the cable out removes the wired interface. VHUB treats these as two devices; GearLite
+    /// follows the mouse and keeps its battery smoothing.
+    fn start_relink(&mut self, ctx: &egui::Context) {
+        if self.demo || self.scan_rx.is_some() || self.relink_rx.is_some() {
+            return;
+        }
+        let was_on_receiver = self.mouse.state.connected.then(|| self.mouse.on_receiver());
+        let battery_model = std::mem::take(&mut self.mouse.battery_model);
+        self.mouse = VgnMouseDriver::new(); // release the old handle first
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut mouse = VgnMouseDriver::new();
+            mouse.battery_model = battery_model;
+            let err = match HidApi::new() {
+                Ok(api) => mouse.connect(&api).err(),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = tx.send((mouse, err));
+            ctx.request_repaint();
+        });
+        self.relink_rx = Some((rx, was_on_receiver));
+    }
+
+    fn poll_relink(&mut self) {
+        let Some((rx, was_on_receiver)) = &self.relink_rx else { return };
+        let was_on_receiver = *was_on_receiver;
+        let (mouse, err) = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (VgnMouseDriver::new(), None),
+        };
+        self.relink_rx = None;
+        self.mouse = mouse;
+        self.mouse_ui.on_reload(&self.mouse.state);
+        self.wake_poll_backoff = false;
+        self.poll_err_streak = 0;
+        self.last_battery_poll = Instant::now();
+        self.last_wake_poll = Instant::now();
+        let m = &self.mouse.state;
+        let lost_before = self.mouse_lost;
+        self.mouse_lost = !m.connected;
+        if !m.connected {
+            if !lost_before {
+                self.fb.error(tr("The mouse was disconnected.", "Chuột đã ngắt kết nối."), err);
+            }
+        } else if was_on_receiver.is_none() {
+            self.fb.ok(tr("The mouse is connected again.", "Đã kết nối lại chuột."));
+        } else if Some(self.mouse.on_receiver()) != was_on_receiver {
+            self.fb.info(if self.mouse.on_receiver() {
+                tr("Switched to the 2.4 GHz receiver.", "Đã chuyển sang đầu thu 2.4 GHz.")
+            } else {
+                tr("Switched to the cable.", "Đã chuyển sang kết nối có dây.")
+            });
+        }
+    }
+
     fn poll_scan(&mut self) {
         let Some(rx) = &self.scan_rx else { return };
         let res = match rx.try_recv() {
@@ -243,6 +315,7 @@ impl GearLiteApp {
             }
         };
         self.scan_rx = None;
+        self.mouse_lost = false;
         self.mouse = res.mouse;
         self.qmk = res.qmk;
         self.sparklink = res.sparklink;
@@ -342,6 +415,19 @@ impl GearLiteApp {
             return;
         }
         let m = &mut self.mouse;
+        // After the mouse went away (e.g. cable pulled with no receiver plugged in), notice
+        // when it is plugged back in. Only lists devices, so it is cheap.
+        if self.mouse_lost
+            && !m.state.connected
+            && !self.want_relink
+            && self.last_wake_poll.elapsed() >= Duration::from_secs(3)
+        {
+            self.last_wake_poll = Instant::now();
+            if HidApi::new().is_ok_and(|api| VgnMouseDriver::any_present(&api)) {
+                self.want_relink = true;
+            }
+            return;
+        }
         // Every 5 s, like VHUB: pick up anything the mouse reported on its own (charger
         // plugged in, DPI button, profile switch), then read the battery.
         if m.state.connected && m.state.online && self.last_battery_poll.elapsed() >= BATTERY_POLL {
@@ -360,16 +446,13 @@ impl GearLiteApp {
                     poll_err = Some(e);
                 }
             }
-            if let Some(e) = poll_err {
+            if poll_err.is_some() {
+                // Usually the cable was pulled out (its interface is gone): reconnect on
+                // whatever interface has the mouse now, e.g. the receiver.
                 self.poll_err_streak = self.poll_err_streak.saturating_add(1);
-                if self.poll_err_streak >= 3 {
-                    let name = m.state.product_name.clone();
-                    m.disconnect();
+                if self.poll_err_streak >= 2 {
                     self.poll_err_streak = 0;
-                    self.fb.error(
-                        tr("{d} was disconnected.", "{d} đã ngắt kết nối.").replace("{d}", &name),
-                        Some(e),
-                    );
+                    self.want_relink = true;
                 }
             } else {
                 self.poll_err_streak = 0;
@@ -408,10 +491,16 @@ impl GearLiteApp {
         };
         if m.state.connected
             && !m.state.online
-            && self.page == Page::Mouse
+            && !self.want_relink
             && self.last_wake_poll.elapsed() >= wake_interval
         {
             self.last_wake_poll = Instant::now();
+            // The receiver says "offline" both when the mouse sleeps and when its cable was
+            // just plugged in. In the second case the mouse is on another interface now.
+            if HidApi::new().is_ok_and(|api| m.other_interface_present(&api)) {
+                self.want_relink = true;
+                return;
+            }
             match m.probe_online() {
                 Ok(true) => match m.refresh_all() {
                     Ok(()) => {
@@ -498,7 +587,7 @@ impl GearLiteApp {
                 });
                 ui.add_space(26.0);
 
-                let scanning = self.scan_rx.is_some();
+                let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
                 ui.horizontal(|ui| {
                     ui.set_min_height(26.0);
                     ui.add_space(8.0);
@@ -562,7 +651,7 @@ impl GearLiteApp {
     }
 
     fn nav_device(&mut self, ui: &mut egui::Ui, page: Page) {
-        let scanning = self.scan_rx.is_some();
+        let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
         let offline = |scanning: bool| {
             if scanning {
                 (tr("Looking…", "Đang tìm…").to_string(), pal::FAINT)
@@ -772,6 +861,7 @@ impl GearLiteApp {
 impl eframe::App for GearLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.poll_relink();
         #[cfg(debug_assertions)]
         self.tour_tick(ctx);
 
@@ -779,6 +869,9 @@ impl eframe::App for GearLiteApp {
             self.on_close();
         }
         self.background_tasks();
+        if std::mem::take(&mut self.want_relink) {
+            self.start_relink(ctx);
+        }
 
         let zoom = self.prefs.text_size.zoom();
         if (zoom - self.applied_zoom).abs() > 0.001 {
@@ -803,7 +896,7 @@ impl eframe::App for GearLiteApp {
             .show(ctx, |ui| {
                 // Long lines are hard to read on wide windows.
                 ui.set_max_width(ui.available_width().min(980.0));
-                let scanning = self.scan_rx.is_some();
+                let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
                 match self.page {
                     Page::Mouse => mouse_view::show(ui, &mut self.mouse, &mut self.mouse_ui, &mut self.fb, scanning, &mut scan),
                     Page::Keyboard => keyboard_view::show(
@@ -846,7 +939,8 @@ impl eframe::App for GearLiteApp {
         }
         let mouse_asleep = self.mouse.state.connected && !self.mouse.state.online;
         if (self.page == Page::Settings && self.settings_adv_open)
-            || (mouse_asleep && self.page == Page::Mouse && !self.demo)
+            || (mouse_asleep && !self.demo)
+            || self.mouse_lost
         {
             schedule(if self.wake_poll_backoff && mouse_asleep {
                 Duration::from_secs(10)
