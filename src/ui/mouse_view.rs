@@ -1,15 +1,14 @@
 //! Mouse page.
 //!
-//! Layout follows the big peripheral apps (Razer Synapse, Logitech G HUB, the VGN/ATK web
-//! hubs): a compact device header, four tabs, DPI levels as cards, buttons picked on a
-//! drawing of the mouse, their functions as a grid of tiles.
+//! The mouse itself stands on the stage at the left (`stage`), and four tabs of settings
+//! are beside it: DPI levels on a ruler (`dpi_ruler`), the function of each button as a
+//! grid of tiles, the sensor, and power.
 //! Every change is written to the mouse at once; the notice bar confirms each write.
 
-use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::keyboard::keycodes::KEY_DEFS;
 use crate::mouse::catalog::feat;
-use crate::mouse::vgn;
 use crate::mouse::{
     MacroRepeatMode, MouseButtonFn, MouseMacro, MouseMacroStep, MouseState, VgnMouseDriver,
 };
@@ -17,7 +16,8 @@ use crate::mouse::{
 use super::i18n::tr;
 use super::keyboard_view::basic_key_name;
 use super::picture::{self, Pictures};
-use super::widgets::{self as w, Feedback, Icon, ListItem, SliderSpec, Tone, pal};
+use super::widgets::{self as w, Feedback, Icon, ListItem, SliderSpec, pal};
+use super::{dpi_ruler, stage};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MouseTab {
@@ -109,7 +109,7 @@ pub struct MouseUiState {
     pub selected_button: usize,
     split_xy: bool,
     /// DPI value being dragged/typed (stage, x, y); written when the edit finishes.
-    dpi_edit: Option<(usize, u32, u32)>,
+    pub(super) dpi_edit: Option<(usize, u32, u32)>,
     /// Same for the other sliders, keyed by name.
     pending: Option<(&'static str, i32)>,
     draft: Option<MacroDraft>,
@@ -118,9 +118,9 @@ pub struct MouseUiState {
     /// Name of a plugged-in mouse GearLite recognises but can't talk to.
     pub unsupported: Option<&'static str>,
     confirm: Option<Confirm>,
-    show_device: bool,
-    /// Button under the pointer in the Buttons list (last frame), lit up on the drawing.
-    list_hover: Option<usize>,
+    pub(super) show_device: bool,
+    /// Button under the pointer in the Buttons list (last frame), lit up on the picture.
+    pub(super) list_hover: Option<usize>,
 }
 
 impl Default for MouseUiState {
@@ -188,20 +188,19 @@ const BUTTONS: [(&str, &str); 6] = [
     ("DPI button", "Nút DPI"),
 ];
 
-fn button_name(i: usize) -> &'static str {
+pub(super) fn button_name(i: usize) -> &'static str {
     tr(BUTTONS[i].0, BUTTONS[i].1)
 }
 
 const RATES: &[(u32, &str)] = &[
-    (125, "125 Hz"),
-    (250, "250 Hz"),
-    (500, "500 Hz"),
-    (1000, "1000 Hz"),
-    (2000, "2000 Hz"),
-    (4000, "4000 Hz"),
-    (8000, "8000 Hz"),
+    (125, "125"),
+    (250, "250"),
+    (500, "500"),
+    (1000, "1000"),
+    (2000, "2000"),
+    (4000, "4000"),
+    (8000, "8000"),
 ];
-const DPI_PRESETS: [u32; 6] = [400, 800, 1200, 1600, 3200, 6400];
 
 const SLEEP_OPTIONS: &[(u16, &str, &str)] = &[
     (10, "10 seconds", "10 giây"),
@@ -257,7 +256,7 @@ fn fn_label(f: MouseButtonFn) -> String {
         WheelDown => tr("Scroll down", "Cuộn xuống").into(),
         ScrollLeft => tr("Tilt left", "Cuộn ngang trái").into(),
         ScrollRight => tr("Tilt right", "Cuộn ngang phải").into(),
-        Firepower { count, .. } => tr("Rapid fire ({n}×)", "Bắn liên thanh ({n}×)")
+        Firepower { count, .. } => tr("Rapid fire ({n}×)", "Liên thanh ({n}×)")
             .replace("{n}", &count.max(1).to_string()),
         ReportRateSwitch => tr("Next polling rate", "Đổi tần số phản hồi").into(),
         ProfileSwitch => tr("Next profile", "Đổi cấu hình").into(),
@@ -300,14 +299,13 @@ fn battery_status(st: &MouseState) -> BatteryStatus {
 
 fn battery_color(status: BatteryStatus) -> Color32 {
     match status {
-        BatteryStatus::Full => pal::OK,
-        BatteryStatus::TopOff | BatteryStatus::Charging => pal::ACCENT,
+        BatteryStatus::Full | BatteryStatus::TopOff | BatteryStatus::Charging => pal::OK,
         BatteryStatus::Low => pal::DANGER,
-        BatteryStatus::OnBattery => pal::OK,
+        BatteryStatus::OnBattery => pal::TEXT,
     }
 }
 
-fn battery_text(st: &MouseState) -> String {
+pub(super) fn battery_text(st: &MouseState) -> String {
     let mut t = format!("{}%", st.battery_level);
     t += match battery_status(st) {
         BatteryStatus::Full => tr(" · full", " · đã đầy"),
@@ -318,13 +316,10 @@ fn battery_text(st: &MouseState) -> String {
     t
 }
 
-/// Sidebar battery: level, charging, color (red when low, accent while charging).
+/// Battery in the rail and on the stage: level, charging, color (red when low, green while
+/// charging).
 pub fn battery_badge(st: &MouseState) -> (u8, bool, Color32) {
-    let color = match battery_status(st) {
-        BatteryStatus::OnBattery => pal::MUTED,
-        other => battery_color(other),
-    };
-    (st.battery_level, st.battery_charging, color)
+    (st.battery_level, st.battery_charging, battery_color(battery_status(st)))
 }
 
 /// "8K", "8K Nano", "1K" … for the receiver the mouse is talking through.
@@ -342,7 +337,7 @@ fn receiver_kind(st: &MouseState) -> Option<String> {
     Some(if nano { format!("{rate} Nano") } else { rate.to_string() })
 }
 
-fn link_text(st: &MouseState) -> String {
+pub(super) fn link_text(st: &MouseState) -> String {
     if st.is_wired {
         return tr("Wired (USB cable)", "Có dây (cáp USB)").into();
     }
@@ -350,14 +345,6 @@ fn link_text(st: &MouseState) -> String {
         Some(k) => tr("2.4 GHz · {k} receiver", "2.4 GHz · đầu thu {k}").replace("{k}", &k),
         None => tr("2.4 GHz wireless", "Không dây 2.4 GHz").into(),
     }
-}
-
-/// "800 DPI · 1000 Hz" for the header.
-fn live_text(st: &MouseState) -> String {
-    let count = (st.max_dpi_stages as usize).clamp(1, 8);
-    let d = &st.dpis[(st.current_dpi_stage as usize).min(count - 1)];
-    let dpi = if d.x == d.y { d.x.to_string() } else { format!("{}×{}", d.x, d.y) };
-    format!("{dpi} DPI · {} Hz", st.report_rate_hz)
 }
 
 fn on_off(title: &str, on: bool) -> String {
@@ -417,75 +404,26 @@ pub fn show(
     }
 
     let st = d.state.clone();
-    let link_icon = if st.is_wired { Icon::Cable } else { Icon::Wireless };
-    let mut chips = vec![w::Chip::icon(link_icon, if st.online { pal::OK } else { pal::WARN }, link_text(&st))];
-    if st.online {
-        chips.push(w::Chip::battery(battery_color(battery_status(&st)), battery_text(&st), st.battery_level));
-        chips.push(w::Chip::plain(live_text(&st)));
-    } else {
-        chips.push(w::Chip::dot(pal::WARN, tr("Asleep", "Đang ngủ")));
-    }
-    let mut reload = false;
-    let picture = s.pictures.get(ui.ctx(), &st);
-    let photo = picture.as_ref().map(|p| &p.1);
-    let mut open_info = false;
-    let art = |ui: &mut Ui| {
-        const H: f32 = 78.0;
-        let (rect, r) = ui.allocate_exact_size(vec2((H * picture::ASPECT).ceil() + 8.0, H), Sense::click());
-        if ui.is_rect_visible(rect) {
-            picture::paint(ui.painter(), rect, st.look, photo, if st.online { 1.0 } else { 0.55 });
-        }
-        open_info = r
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tr("About this mouse", "Thông tin chuột"))
-            .clicked();
-    };
-    w::device_header_with(ui, art, &st.product_name, &chips, |ui| {
-        if w::icon_button(ui, Icon::Gear, tr("Device info, pairing & factory reset", "Thông tin thiết bị, ghép đôi & khôi phục")).clicked() {
-            s.show_device = true;
-        }
-        reload = w::icon_button(ui, Icon::Refresh, tr("Read every setting from the mouse again", "Đọc lại toàn bộ cài đặt từ chuột"))
-            .clicked();
-    });
-    if open_info {
-        s.show_device = true;
-    }
-    if reload {
-        let r = d.refresh_all();
-        s.on_reload(&d.state);
-        fb.report(r, || tr("Settings read from the mouse.", "Đã đọc lại cài đặt từ chuột.").into());
-    }
-
     if !st.online {
-        w::callout(
+        let check = w::empty_state(
             ui,
-            Tone::Warn,
+            Icon::Wireless,
+            tr("The mouse is asleep", "Chuột đang ngủ"),
             tr(
-                "The receiver is connected but the mouse is asleep. Move or click it — GearLite reconnects by itself.",
-                "Đã thấy đầu thu nhưng chuột đang ngủ. Di chuyển hoặc bấm chuột — GearLite sẽ tự kết nối lại.",
+                "The receiver is connected. Move or click the mouse and GearLite picks it up by itself.",
+                "Đã thấy đầu thu. Di chuyển hoặc bấm chuột, GearLite sẽ tự kết nối lại.",
             ),
+            &[],
+            Some(tr("Check now", "Kiểm tra ngay")),
         );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            w::dot(ui, pal::WARN);
-            ui.label(w::muted(tr("Waiting for the mouse…", "Đang chờ chuột…")));
-            ui.add_space(8.0);
-            if ui.button(tr("Check now", "Kiểm tra ngay")).clicked() {
-                let r = d.refresh_all();
-                s.on_reload(&d.state);
-                if d.state.online {
-                    fb.ok(tr("The mouse woke up and is connected.", "Chuột đã thức và được kết nối."));
-                } else if let Err(e) = r {
-                    fb.device_error(e);
-                }
+        if check {
+            let r = d.refresh_all();
+            s.on_reload(&d.state);
+            if d.state.online {
+                fb.ok(tr("The mouse woke up and is connected.", "Chuột đã thức và được kết nối."));
+            } else if let Err(e) = r {
+                fb.device_error(e);
             }
-        });
-        // The mouse itself, dimmed until it wakes up.
-        let h = (ui.available_height() - 24.0).clamp(0.0, 300.0);
-        if h >= 120.0 {
-            ui.add_space(12.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-            picture::paint(ui.painter(), rect, st.look, photo, 0.35);
         }
         device_dialog(ui.ctx(), d, s, fb);
         handle_confirm(ui.ctx(), d, s, fb);
@@ -506,7 +444,7 @@ pub fn show(
             if st.support_profiles {
                 let opts = [(0u8, "1"), (1, "2"), (2, "3"), (3, "4")];
                 profile_pick = w::segmented(ui, Some(st.profile), &opts);
-                ui.label(w::overline(tr("Profile", "Cấu hình")).size(11.5)).on_hover_text(tr(
+                ui.label(w::small_muted(tr("Profile", "Cấu hình"))).on_hover_text(tr(
                     "The mouse stores 4 profiles, each with its own DPI, buttons and sensor settings.",
                     "Chuột lưu 4 cấu hình, mỗi cấu hình có DPI, nút bấm và cảm biến riêng.",
                 ));
@@ -520,7 +458,7 @@ pub fn show(
     }
 
     // One scroll position per tab, so every tab opens at the top.
-    egui::ScrollArea::vertical().id_salt(("mouse", s.tab)).auto_shrink([false, false]).show(ui, |ui| match s.tab {
+    w::page_scroll(ui, ("mouse", s.tab), |ui| match s.tab {
         MouseTab::Dpi => dpi_tab(ui, d, s, fb),
         MouseTab::Buttons => buttons_tab(ui, d, s, fb),
         MouseTab::Sensor => sensor_tab(ui, d, s, fb),
@@ -537,91 +475,93 @@ pub fn show(
 // DPI & polling
 // ---------------------------------------------------------------------------------------
 
+/// Switch the mouse to level `idx` and say so.
+pub(super) fn use_level(d: &mut VgnMouseDriver, fb: &mut Feedback, idx: usize) {
+    let dpi = d.state.dpis[idx].x;
+    fb.report(d.set_current_dpi_stage(idx as u8), || {
+        tr("Now using level {n} ({v} DPI).", "Đang dùng mức {n} ({v} DPI).")
+            .replace("{n}", &(idx + 1).to_string())
+            .replace("{v}", &dpi.to_string())
+    });
+}
+
+/// Write the value of one level, rounded to what the sensor can do.
+fn set_level(d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback, idx: usize, x: u32, y: u32) {
+    s.dpi_edit = None;
+    let sensor = d.state.sensor;
+    let (x, y) = (sensor.snap_dpi(x), sensor.snap_dpi(y));
+    if (x, y) == (d.state.dpis[idx].x, d.state.dpis[idx].y) {
+        return;
+    }
+    fb.report(d.set_dpi_xy(idx, x, y), || {
+        let v = if x == y { x.to_string() } else { format!("{x} × {y}") };
+        tr("Level {n} set to {v} DPI.", "Đã đặt mức {n} = {v} DPI.")
+            .replace("{n}", &(idx + 1).to_string())
+            .replace("{v}", &v)
+    });
+}
+
+fn set_level_count(d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback, count: usize) {
+    let before = (d.state.max_dpi_stages as usize).clamp(1, 8);
+    s.dpi_edit = None;
+    if count > before {
+        fb.report(d.set_max_dpi_stages(count as u8), || {
+            tr("Added level {n}.", "Đã thêm mức {n}.").replace("{n}", &count.to_string())
+        });
+        return;
+    }
+    // The level in use has to be one that stays.
+    let mut r = Ok(());
+    if stage::active_level(&d.state) >= count {
+        r = d.set_current_dpi_stage(count as u8 - 1);
+    }
+    let r = r.and_then(|_| d.set_max_dpi_stages(count as u8));
+    fb.report(r, || tr("Removed level {n}.", "Đã bớt mức {n}.").replace("{n}", &before.to_string()));
+}
+
 fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback) {
     let st = d.state.clone();
     let count = (st.max_dpi_stages as usize).clamp(1, 8);
-    let active = (st.current_dpi_stage as usize).min(count - 1);
+    let active = stage::active_level(&st);
     let max = st.sensor.max_dpi();
 
     w::section(
         ui,
         tr("DPI levels", "Các mức DPI"),
         Some(tr(
-            "Higher DPI moves the pointer further for the same hand movement. The DPI button on the mouse steps through these levels. Click a level to use it now; the one in use can be adjusted below.",
-            "DPI càng cao, con trỏ đi càng xa với cùng một cử động tay. Nút DPI trên chuột chuyển lần lượt qua các mức này. Bấm vào một mức để dùng ngay; mức đang dùng được chỉnh ở bên dưới.",
+            "Higher DPI moves the pointer further for the same hand movement. The DPI button on the mouse steps through these levels.",
+            "DPI càng cao, con trỏ đi càng xa với cùng một cử động tay. Nút DPI trên chuột chuyển lần lượt qua các mức này.",
         )),
         |ui| {
-            let mut remove_last = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for idx in 0..count {
-                    let (shown_x, shown_y) = match s.dpi_edit {
-                        Some((i, x, y)) if i == idx => (x, y),
-                        _ => (st.dpis[idx].x, st.dpis[idx].y),
-                    };
-                    let removable = count > 1 && idx == count - 1;
-                    let (card, remove) = dpi_card(ui, idx, (shown_x, shown_y), st.dpis[idx].color, idx == active, removable);
-                    remove_last |= remove;
-                    if card.clicked() && !remove && idx != active {
-                        let dpi = st.dpis[idx].x;
-                        fb.report(d.set_current_dpi_stage(idx as u8), || {
-                            tr("Now using level {n} ({v} DPI).", "Đang dùng mức {n} ({v} DPI).")
-                                .replace("{n}", &(idx + 1).to_string())
-                                .replace("{v}", &dpi.to_string())
-                        });
-                    }
+            let values: Vec<u32> = (0..count)
+                .map(|i| s.dpi_edit.filter(|e| e.0 == i).map_or(st.dpis[i].x, |e| e.1))
+                .collect();
+            let step = st.sensor.dpi_ui_step() as u32;
+            // With separate axes the ruler moves the horizontal one.
+            let y_for = |i: usize, x: u32| if s.split_xy { st.dpis[i].y } else { x };
+            match dpi_ruler::show(ui, &st, &values, active, max, step) {
+                Some(dpi_ruler::Action::Drag(i, x)) => s.dpi_edit = Some((i, x, y_for(i, x))),
+                Some(dpi_ruler::Action::Set(i, x)) => {
+                    let y = y_for(i, x);
+                    set_level(d, s, fb, i, x, y);
                 }
-                if count < st.dpi_stage_limit as usize && add_card(ui, tr("Add a level", "Thêm mức")).clicked() {
-                    fb.report(d.set_max_dpi_stages(count as u8 + 1), || {
-                        tr("Added level {n}.", "Đã thêm mức {n}.").replace("{n}", &(count + 1).to_string())
-                    });
-                }
-            });
-            {
-                if remove_last {
-                    let new_count = count - 1;
-                    s.dpi_edit = None;
-                    let mut r = Ok(());
-                    if active >= new_count {
-                        r = d.set_current_dpi_stage(new_count as u8 - 1);
-                    }
-                    let r = r.and_then(|_| d.set_max_dpi_stages(new_count as u8));
-                    fb.report(r, || tr("Removed level {n}.", "Đã bớt mức {n}.").replace("{n}", &count.to_string()));
-                }
+                Some(dpi_ruler::Action::Use(i)) => use_level(d, fb, i),
+                None => {}
             }
-
             w::row_gap(ui);
 
-            // Editor for the level in use.
-            let level = tr("Level {n}", "Mức {n}").replace("{n}", &(active + 1).to_string());
+            let level = tr("Level {n}, in use", "Mức {n}, đang dùng").replace("{n}", &(active + 1).to_string());
             w::setting_row(
                 ui,
                 &level,
-                Some(tr("Drag, or click the number to type it.", "Kéo thanh trượt, hoặc bấm vào số để gõ.")),
-                |ui| {
-                    dpi_editor(ui, d, s, active, (st.dpis[active].x, st.dpis[active].y), max, fb);
-                },
+                Some(tr("Drag its tag on the ruler, or type the exact number.", "Kéo thẻ trên thước, hoặc gõ số chính xác.")),
+                |ui| dpi_editor(ui, d, s, active, (st.dpis[active].x, st.dpis[active].y), max, fb),
             );
-            w::setting_row(ui, tr("Quick pick", "Chọn nhanh"), None, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for v in DPI_PRESETS.into_iter().filter(|&v| v <= max) {
-                        let on = st.dpis[active].x == v && st.dpis[active].y == v;
-                        if w::choice_chip(ui, on, v.to_string()).clicked() && !on {
-                            s.dpi_edit = None;
-                            fb.report(d.set_dpi_xy(active, v, v), || {
-                                tr("Level {n} set to {v} DPI.", "Đã đặt mức {n} = {v} DPI.")
-                                    .replace("{n}", &(active + 1).to_string())
-                                    .replace("{v}", &v.to_string())
-                            });
-                        }
-                    }
-                });
-            });
+            w::row_gap(ui);
             w::setting_row(
                 ui,
                 tr("Light color", "Màu đèn báo"),
-                Some(tr("The color the mouse's DPI light shows for this level.", "Màu đèn DPI trên chuột khi ở mức này.")),
+                Some(tr("What the mouse's DPI light shows for this level.", "Màu đèn DPI trên chuột khi ở mức này.")),
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -637,66 +577,93 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
                     });
                 },
             );
-            if st.sensor.supports_xy_dpi() {
-                w::row_gap(ui);
-                if let Some(v) = toggle_row(
-                    ui,
-                    tr("Separate horizontal / vertical", "DPI ngang / dọc riêng"),
-                    tr(
-                        "Different sensitivity left-right and up-down. Most people leave this off.",
-                        "Độ nhạy ngang và dọc khác nhau. Hầu hết mọi người để tắt.",
-                    ),
-                    s.split_xy,
-                ) {
-                    s.split_xy = v;
-                }
-            }
-
-            if st.dpi_toggle_supported {
-                w::row_gap(ui);
-                let title = tr("DPI switch button", "Bật nút chuyển DPI");
-                if let Some(v) = toggle_row(
-                    ui,
-                    title,
-                    tr(
-                        "Turn off to prevent accidental DPI changes while gaming.",
-                        "Tắt để tránh bấm nhầm đổi DPI khi đang chơi game.",
-                    ),
-                    st.dpi_toggle_enabled,
-                ) {
-                    fb.report(d.set_dpi_toggle_enabled(v), || on_off(title, v));
-                }
-            }
-
-            if st.dpi_led.supported {
-                w::row_gap(ui);
-                let title = tr("DPI indicator light", "Đèn báo DPI");
-                w::setting_row(ui, title, None, |ui| {
-                    let modes = [
-                        (0u8, tr("Off", "Tắt")),
-                        (1, tr("Steady", "Sáng tĩnh")),
-                        (2, tr("Breathing", "Hô hấp")),
-                    ];
-                    if let Some(m) = w::segmented(ui, Some(st.dpi_led.mode), &modes) {
-                        fb.report(
-                            d.set_dpi_led(m, st.dpi_led.brightness, st.dpi_led.speed),
-                            || format!("{title}: {}", modes.iter().find(|o| o.0 == m).map(|o| o.1).unwrap_or("")),
-                        );
+            w::row_gap(ui);
+            w::setting_row(
+                ui,
+                tr("Number of levels", "Số mức"),
+                Some(tr("Levels are added and removed at the end.", "Thêm hoặc bớt ở mức cuối cùng.")),
+                |ui| {
+                    let limit = (st.dpi_stage_limit as usize).max(1);
+                    if let Some(n) = w::stepper(ui, count, 1..=limit) {
+                        set_level_count(d, s, fb, n);
                     }
-                    if st.dpi_led.mode != 0 {
-                        ui.add_space(6.0);
-                        let bris = [(0u8, tr("Low", "Thấp")), (1, tr("Med", "Vừa")), (2, tr("High", "Cao"))];
-                        if let Some(b) = w::segmented(ui, Some(st.dpi_led.brightness), &bris) {
-                            fb.report(d.set_dpi_led(st.dpi_led.mode, b, st.dpi_led.speed), || {
-                                format!("{title}: {}", bris[b as usize].1)
-                            });
-                        }
-                    }
-                });
-            }
+                },
+            );
         },
     );
 
+    polling_section(ui, d, fb, &st);
+
+    if !(st.sensor.supports_xy_dpi() || st.dpi_toggle_supported || st.dpi_led.supported) {
+        return;
+    }
+    w::section(ui, tr("More DPI options", "Tuỳ chọn DPI khác"), None, |ui| {
+        let mut first = true;
+        if st.sensor.supports_xy_dpi() {
+            first = false;
+            if let Some(v) = toggle_row(
+                ui,
+                tr("Separate horizontal / vertical", "DPI ngang / dọc riêng"),
+                tr(
+                    "Different sensitivity left-right and up-down. Most people leave this off.",
+                    "Độ nhạy ngang và dọc khác nhau. Hầu hết mọi người để tắt.",
+                ),
+                s.split_xy,
+            ) {
+                s.split_xy = v;
+            }
+        }
+
+        if st.dpi_toggle_supported {
+            if !std::mem::take(&mut first) {
+                w::row_gap(ui);
+            }
+            let title = tr("DPI switch button", "Bật nút chuyển DPI");
+            if let Some(v) = toggle_row(
+                ui,
+                title,
+                tr(
+                    "Turn off to prevent accidental DPI changes while gaming.",
+                    "Tắt để tránh bấm nhầm đổi DPI khi đang chơi game.",
+                ),
+                st.dpi_toggle_enabled,
+            ) {
+                fb.report(d.set_dpi_toggle_enabled(v), || on_off(title, v));
+            }
+        }
+
+        if st.dpi_led.supported {
+            if !first {
+                w::row_gap(ui);
+            }
+            let title = tr("DPI indicator light", "Đèn báo DPI");
+            w::setting_row(ui, title, None, |ui| {
+                let modes = [
+                    (0u8, tr("Off", "Tắt")),
+                    (1, tr("Steady", "Sáng tĩnh")),
+                    (2, tr("Breathing", "Hô hấp")),
+                ];
+                if let Some(m) = w::segmented(ui, Some(st.dpi_led.mode), &modes) {
+                    fb.report(
+                        d.set_dpi_led(m, st.dpi_led.brightness, st.dpi_led.speed),
+                        || format!("{title}: {}", modes.iter().find(|o| o.0 == m).map(|o| o.1).unwrap_or("")),
+                    );
+                }
+                if st.dpi_led.mode != 0 {
+                    ui.add_space(6.0);
+                    let bris = [(0u8, tr("Low", "Thấp")), (1, tr("Med", "Vừa")), (2, tr("High", "Cao"))];
+                    if let Some(b) = w::segmented(ui, Some(st.dpi_led.brightness), &bris) {
+                        fb.report(d.set_dpi_led(st.dpi_led.mode, b, st.dpi_led.speed), || {
+                            format!("{title}: {}", bris[b as usize].1)
+                        });
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn polling_section(ui: &mut Ui, d: &mut VgnMouseDriver, fb: &mut Feedback, st: &MouseState) {
     w::section(
         ui,
         tr("Polling rate", "Tần số phản hồi"),
@@ -706,11 +673,15 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
         )),
         |ui| {
             let count = RATES.iter().take_while(|&&(hz, _)| hz <= st.max_report_rate).count();
-            if let Some(hz) = w::segmented(ui, Some(st.report_rate_hz), &RATES[..count]) {
-                fb.report(d.set_report_rate(hz), || {
-                    tr("Polling rate set to {v} Hz.", "Đã đặt tần số phản hồi {v} Hz.").replace("{v}", &hz.to_string())
-                });
-            }
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 34.0;
+                if let Some(hz) = w::segmented_wide(ui, Some(st.report_rate_hz), &RATES[..count], width) {
+                    fb.report(d.set_report_rate(hz), || {
+                        tr("Polling rate set to {v} Hz.", "Đã đặt tần số phản hồi {v} Hz.").replace("{v}", &hz.to_string())
+                    });
+                }
+                ui.label(w::muted("Hz"));
+            });
             if st.max_report_rate < 8000 {
                 ui.label(w::small_muted(
                     tr("Up to {v} Hz on this connection.", "Tối đa {v} Hz với kiểu kết nối này.")
@@ -721,98 +692,8 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
     );
 }
 
-const DPI_CARD: egui::Vec2 = egui::Vec2::new(118.0, 82.0);
-
-/// One DPI level as a card: its light color, "LEVEL n", the value in big numerals. The level
-/// in use is outlined. The last card gets a ✕ on hover to remove it (the mouse only stores
-/// how many levels there are, so only the last one can go). Returns (card, remove clicked).
-fn dpi_card(ui: &mut Ui, idx: usize, dpi: (u32, u32), rgb: [u8; 3], active: bool, removable: bool) -> (egui::Response, bool) {
-    let (rect, resp) = ui.allocate_exact_size(DPI_CARD, Sense::click());
-    let x_rect = Rect::from_center_size(rect.right_top() + vec2(-15.0, 15.0), vec2(20.0, 20.0));
-    let x_resp = removable.then(|| {
-        ui.interact(x_rect, resp.id.with("remove"), Sense::click())
-            .on_hover_text(tr("Remove this level", "Bớt mức này"))
-    });
-    let x_hot = x_resp.as_ref().is_some_and(|r| r.hovered());
-    let show_x = removable && (resp.hovered() || x_hot);
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let (fill, stroke) = if active {
-            (pal::ACCENT_DIM, Stroke::new(1.5_f32, pal::ACCENT))
-        } else if resp.hovered() || x_hot {
-            (pal::HOVER, Stroke::NONE)
-        } else {
-            (pal::CONTROL, Stroke::NONE)
-        };
-        p.rect(rect, CornerRadius::same(11), fill, stroke, StrokeKind::Inside);
-        if resp.has_focus() {
-            p.rect_stroke(rect.expand(2.0), CornerRadius::same(13), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Outside);
-        }
-        // The level's light: a small glowing bar.
-        let led = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        let bar = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(16.0, 5.0));
-        p.rect_filled(bar.expand(2.5), CornerRadius::same(5), led.gamma_multiply(0.22));
-        p.rect_filled(bar, CornerRadius::same(3), led);
-        p.text(
-            pos2(bar.right() + 9.0, bar.center().y),
-            egui::Align2::LEFT_CENTER,
-            tr("LEVEL {n}", "MỨC {n}").replace("{n}", &(idx + 1).to_string()),
-            FontId::new(11.5, w::display_family()),
-            if active { pal::TEXT } else { pal::MUTED },
-        );
-        let (text, size) = if dpi.0 == dpi.1 {
-            (dpi.0.to_string(), 30.0)
-        } else {
-            (format!("{}×{}", dpi.0, dpi.1), 18.0)
-        };
-        let color = if active { Color32::WHITE } else { pal::TEXT };
-        let g = ui.fonts(|f| f.layout_no_wrap(text, FontId::new(size, w::display_family()), color));
-        let base = rect.left_bottom() + vec2(14.0, -12.0);
-        let num_pos = pos2(base.x, base.y - g.size().y);
-        let num_w = g.size().x;
-        p.galley(num_pos, g, color);
-        if dpi.0 == dpi.1 {
-            p.text(
-                pos2(base.x + num_w + 4.0, base.y - 6.0),
-                egui::Align2::LEFT_BOTTOM,
-                "DPI",
-                FontId::new(11.0, w::display_family()),
-                pal::FAINT,
-            );
-        }
-        if show_x {
-            let c = x_rect.center();
-            p.circle_filled(c, 10.0, if x_hot { pal::DANGER.gamma_multiply(0.85) } else { pal::RAISED });
-            w_icon(p, Rect::from_center_size(c, vec2(11.0, 11.0)), Icon::Close, Color32::WHITE);
-        }
-    }
-    let removed = x_resp.is_some_and(|r| r.clicked());
-    let resp = resp.on_hover_text(if active { tr("In use", "Đang dùng") } else { tr("Click to use this level", "Bấm để dùng mức này") });
-    (resp, removed)
-}
-
 fn w_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     super::icons::paint(p, rect, icon, color);
-}
-
-/// Dashed "+" tile that adds a DPI level.
-fn add_card(ui: &mut Ui, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, DPI_CARD.y), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let hot = resp.hovered() || resp.has_focus();
-        if hot {
-            p.rect_filled(rect, CornerRadius::same(11), pal::CONTROL);
-        }
-        let r = rect.shrink(0.5);
-        let color = if hot { Color32::from_rgb(110, 114, 124) } else { pal::BORDER };
-        let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-        for shape in egui::Shape::dashed_line(&pts, Stroke::new(1.0_f32, color), 4.0, 3.0) {
-            p.add(shape);
-        }
-        w_icon(p, Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), Icon::Plus, if hot { pal::TEXT } else { pal::MUTED });
-    }
-    resp.on_hover_text(tip)
 }
 
 fn dpi_editor(
@@ -828,23 +709,15 @@ fn dpi_editor(
         Some((i, x, y)) if i == idx => (x, y),
         _ => current,
     };
+    let field = |ui: &mut Ui, v: &mut u32| ui.add(egui::DragValue::new(v).range(50..=max).speed(10.0).suffix(" DPI"));
     let (changed, commit) = if s.split_xy {
-        let mut ch = false;
-        let mut cm = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(w::muted(tr("Horizontal", "Ngang")));
-            let rx = ui.add(egui::DragValue::new(&mut x).range(50..=max).speed(10.0).suffix(" DPI"));
-            ui.add_space(6.0);
-            ui.label(w::muted(tr("Vertical", "Dọc")));
-            let ry = ui.add(egui::DragValue::new(&mut y).range(50..=max).speed(10.0).suffix(" DPI"));
-            ch = rx.changed() || ry.changed();
-            cm = w::commit_now(&rx) || w::commit_now(&ry);
-        });
-        (ch, cm)
+        ui.label(w::muted(tr("Horizontal", "Ngang")));
+        let rx = field(ui, &mut x);
+        ui.label(w::muted(tr("Vertical", "Dọc")));
+        let ry = field(ui, &mut y);
+        (rx.changed() || ry.changed(), w::commit_now(&rx) || w::commit_now(&ry))
     } else {
-        ui.spacing_mut().slider_width = (ui.available_width() - 100.0).clamp(110.0, 420.0);
-        let step = d.state.sensor.dpi_ui_step();
-        let r = w::slider(ui, &mut x, 50..=max, SliderSpec { log: true, step, suffix: " DPI", ..Default::default() });
+        let r = field(ui, &mut x);
         y = x;
         (r.changed(), w::commit_now(&r))
     };
@@ -852,17 +725,7 @@ fn dpi_editor(
         s.dpi_edit = Some((idx, x, y));
     }
     if commit {
-        s.dpi_edit = None;
-        let sensor = d.state.sensor;
-        let (sx, sy) = (sensor.snap_dpi(x), sensor.snap_dpi(y));
-        if (sx, sy) != current {
-            fb.report(d.set_dpi_xy(idx, sx, sy), || {
-                let v = if sx == sy { sx.to_string() } else { format!("{sx} × {sy}") };
-                tr("Level {n} set to {v} DPI.", "Đã đặt mức {n} = {v} DPI.")
-                    .replace("{n}", &(idx + 1).to_string())
-                    .replace("{v}", &v)
-            });
-        }
+        set_level(d, s, fb, idx, x, y);
     }
 }
 
@@ -885,7 +748,7 @@ fn shortcut_name(keys: &[(u8, u16)]) -> String {
     keys.iter().map(name).collect::<Vec<_>>().join(" + ")
 }
 
-fn button_summary(st: &MouseState, i: usize) -> String {
+pub(super) fn button_summary(st: &MouseState, i: usize) -> String {
     match st.buttons[i] {
         MouseButtonFn::Shortcut if !st.shortcuts[i].is_empty() => shortcut_name(&st.shortcuts[i]),
         MouseButtonFn::Macro(_, _) if !st.macros[i].name.is_empty() => format!("Macro: {}", st.macros[i].name),
@@ -896,169 +759,40 @@ fn button_summary(st: &MouseState, i: usize) -> String {
 fn buttons_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback) {
     let st = d.state.clone();
     ui.horizontal_top(|ui| {
-        let left_w = (ui.available_width() * 0.54).clamp(368.0, 440.0);
+        let left_w = (ui.available_width() * 0.36).clamp(180.0, 270.0);
         ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(left_w);
             w::section_head(
                 ui,
                 tr("Buttons", "Các nút"),
                 Some(tr(
-                    "Click a button on the picture or in the list, then pick what it does on the right.",
-                    "Bấm một nút trên hình hoặc trong danh sách, rồi chọn chức năng ở bên phải.",
+                    "Click a button on the mouse or in this list, then pick what it does on the right.",
+                    "Bấm một nút trên hình chuột hoặc trong danh sách này, rồi chọn chức năng ở bên phải.",
                 )),
             );
-            w::card(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    const LIST_H: f32 = 6.0 * 52.0 + 5.0 * 2.0;
-                    // The picture takes what the names in the list leave over.
-                    const LIST_W: f32 = 186.0;
-                    let h = ((ui.available_width() - LIST_W - 12.0 - DIAGRAM_LEFT) / picture::ASPECT).clamp(190.0, 290.0);
-                    let size = vec2((h * picture::ASPECT).floor() + DIAGRAM_LEFT, h);
-                    ui.vertical(|ui| {
-                        ui.add_space(((LIST_H - h) * 0.5).max(0.0));
-                        mouse_diagram(ui, size, &st, s);
-                    });
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let mut hovered = None;
-                        for i in 0..6 {
-                            let sub = button_summary(&st, i);
-                            let item = ListItem {
-                                number: Some(i as u8 + 1),
-                                subtitle: Some(&sub),
-                                selected: s.selected_button == i,
-                                ..ListItem::new(button_name(i))
-                            };
-                            let r = w::list_item(ui, item);
-                            if r.hovered() {
-                                hovered = Some(i);
-                            }
-                            if r.clicked() {
-                                s.selected_button = i;
-                            }
-                        }
-                        s.list_hover = hovered;
-                    });
-                });
-            });
-        });
-        ui.add_space(16.0);
-        ui.vertical(|ui| function_picker(ui, d, s, fb, &st));
-    });
-}
-
-// ---------------------------------------------------------------------------------------
-// Mouse drawing (Buttons tab)
-// ---------------------------------------------------------------------------------------
-
-/// Room on the left of the picture for the numbers of the side buttons.
-const DIAGRAM_LEFT: f32 = 13.0;
-
-/// Top view of the mouse with its six buttons as click targets, numbered like the list beside
-/// it, the way ATK HUB, G HUB and Synapse show buttons on a picture of the device. VHUB's
-/// photos and GearLite's drawing share the same framing, so one set of positions fits both.
-struct ButtonMap {
-    drawing: picture::Drawing,
-    /// The DPI button is on the bottom of the mouse, so it can't be pointed at from above.
-    dpi_below: bool,
-}
-
-impl ButtonMap {
-    fn new(area: Rect, dpi_below: bool) -> Self {
-        Self { drawing: picture::Drawing::new(Self::picture_rect(area)), dpi_below }
-    }
-
-    fn picture_rect(area: Rect) -> Rect {
-        Rect::from_min_max(pos2(area.right() - area.height() * picture::ASPECT, area.top()), area.max)
-    }
-
-    /// Where the number of button `i` sits.
-    fn anchor(&self, i: usize) -> Pos2 {
-        let d = &self.drawing;
-        match i {
-            0 => d.at(-0.125, 0.27),
-            1 => d.at(0.125, 0.27),
-            2 => d.wheel().center(),
-            3 => d.side(true).center() - vec2(17.0, 0.0),
-            4 => d.side(false).center() - vec2(17.0, 0.0),
-            _ if self.dpi_below => d.at(0.0, 0.63),
-            _ => d.dpi().center(),
-        }
-    }
-
-    fn hit(&self, p: Pos2) -> Option<usize> {
-        let d = &self.drawing;
-        let near = |i: usize, r: f32| (p - self.anchor(i)).length() < r;
-        if near(3, 11.0) || d.side(true).expand(5.0).contains(p) {
-            Some(3)
-        } else if near(4, 11.0) || d.side(false).expand(5.0).contains(p) {
-            Some(4)
-        } else if d.wheel().expand(3.0).contains(p) {
-            Some(2)
-        } else if near(5, 12.0) || (!self.dpi_below && d.dpi().expand(3.0).contains(p)) {
-            Some(5)
-        } else {
-            d.main_button_at(p)
-        }
-    }
-}
-
-fn mouse_diagram(ui: &mut Ui, size: egui::Vec2, st: &MouseState, s: &mut MouseUiState) {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    // A VGN mouse: the ones GearLite has a table for all carry the DPI button underneath.
-    let dpi_below = !st.look.photo.is_empty() || vgn::lookup(st.vid, st.pid, st.cid, st.mid).is_some();
-    let map = ButtonMap::new(rect, dpi_below);
-    let hover = resp.hover_pos().and_then(|p| map.hit(p));
-    if let (true, Some(i)) = (resp.clicked(), hover) {
-        s.selected_button = i;
-    }
-    let lit = hover.or(s.list_hover);
-    // The user's own picture can show the mouse from any side: numbers would point nowhere.
-    let photo = s.pictures.get(ui.ctx(), st).filter(|p| p.0 == picture::Source::Vhub).map(|p| p.1);
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        picture::paint(p, ButtonMap::picture_rect(rect), st.look, photo.as_ref(), 1.0);
-        let d = &map.drawing;
-        for i in 0..6 {
-            let selected = s.selected_button == i;
-            let hot = lit == Some(i);
-            if selected || hot {
-                let color = if selected { pal::ACCENT.gamma_multiply(0.42) } else { Color32::from_white_alpha(38) };
-                let stroke = Stroke::new(1.5_f32, if selected { pal::ACCENT } else { Color32::from_white_alpha(150) });
-                let outline = |r: Rect| {
-                    p.rect(r.expand(1.5), CornerRadius::same(5), color, stroke, StrokeKind::Outside);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut hovered = None;
+            for i in 0..6 {
+                let sub = button_summary(&st, i);
+                let item = ListItem {
+                    number: i as u8 + 1,
+                    title: button_name(i),
+                    subtitle: &sub,
+                    selected: s.selected_button == i,
                 };
-                match i {
-                    0 | 1 => d.tint_button(p, i, color),
-                    2 => outline(d.wheel()),
-                    3 | 4 => outline(d.side(i == 3)),
-                    _ if !map.dpi_below => outline(d.dpi()),
-                    _ => {}
+                let r = w::list_item(ui, item);
+                if r.hovered() {
+                    hovered = Some(i);
+                }
+                if r.clicked() {
+                    s.selected_button = i;
                 }
             }
-        }
-        if map.dpi_below {
-            let text = tr("Underneath", "Mặt dưới").to_owned();
-            let g = p.layout_no_wrap(text, FontId::new(11.5, w::display_family()), pal::TEXT);
-            let c = map.anchor(5);
-            let pill = Rect::from_min_size(pos2(c.x - 14.0, c.y - 12.0), vec2(g.size().x + 36.0, 24.0)).translate(vec2(-g.size().x * 0.5, 0.0));
-            let stroke = if s.selected_button == 5 { pal::ACCENT } else { Color32::from_white_alpha(40) };
-            p.rect(pill, CornerRadius::same(12), Color32::from_black_alpha(205), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
-            p.galley(pos2(pill.left() + 27.0, pill.center().y - g.size().y * 0.5), g, pal::TEXT);
-            w::number_badge(p, pos2(pill.left() + 13.0, c.y), 6, s.selected_button == 5, lit == Some(5));
-        } else {
-            w::number_badge(p, map.anchor(5), 6, s.selected_button == 5, lit == Some(5));
-        }
-        for i in 0..5 {
-            w::number_badge(p, map.anchor(i), i as u8 + 1, s.selected_button == i, lit == Some(i));
-        }
-    }
-    if let Some(i) = hover {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let text = format!("{} — {}", button_name(i), button_summary(st, i));
-        resp.on_hover_ui(move |ui| w::tip_text(ui, &text));
-    }
+            s.list_hover = hovered;
+        });
+        ui.add_space(12.0);
+        ui.vertical(|ui| function_picker(ui, d, s, fb, &st));
+    });
 }
 
 /// Keys a mouse can send: real HID usages, not the QMK-only codes in the same table.
@@ -1083,7 +817,7 @@ fn chip_group(ui: &mut Ui, title: &str, funcs: &[MouseButtonFn], cur: MouseButto
     ui.add_space(10.0);
 }
 
-const TILE_MIN_W: f32 = 128.0;
+const TILE_MIN_W: f32 = 122.0;
 
 fn function_picker(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback, st: &MouseState) {
     use MouseButtonFn::*;
@@ -1464,7 +1198,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
             return;
         }
         w::setting_row(ui, tr("Name", "Tên"), None, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut dr.mac.name).char_limit(30).desired_width(220.0));
+            ui.add(egui::TextEdit::singleline(&mut dr.mac.name).margin(w::FIELD_PAD).char_limit(30).desired_width(220.0));
         });
         w::setting_row(
             ui,
@@ -1521,7 +1255,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
 
         let n = dr.mac.steps.len();
         ui.horizontal(|ui| {
-            ui.label(w::overline(tr("Steps", "Các bước")));
+            ui.label(w::heading(tr("Steps", "Các bước")));
             let count = format!("{n} / {MAX_MACRO_STEPS}");
             ui.label(if n > MAX_MACRO_STEPS {
                 RichText::new(count).size(12.5).color(pal::DANGER)
@@ -1573,7 +1307,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
                 "Chữ không dấu, số và ký hiệu của bàn phím US.",
             )),
             |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut dr.text).hint_text("hello@example.com").desired_width(220.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut dr.text).margin(w::FIELD_PAD).hint_text("hello@example.com").desired_width(220.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.add_enabled(!dr.text.is_empty(), egui::Button::new(tr("Add", "Thêm"))).clicked() || enter) && !dr.text.is_empty() {
                     let (steps, skipped) = text_to_steps(&dr.text, dr.delay_ms);
@@ -1791,7 +1525,6 @@ fn sensor_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mu
                         fb.report(d.set_angle_tune(on, st.angle_tune_deg), || on_off(title, on));
                     }
                     ui.add_space(8.0);
-                    ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(90.0, 210.0);
                     ui.add_enabled_ui(st.angle_tune_enabled, |ui| {
                         if let Some(deg) = committed_slider(ui, s, "angle", st.angle_tune_deg as i32, -30..=30, "°") {
                             fb.report(d.set_angle_tune(true, deg as i8), || format!("{title}: {deg}°"));
@@ -2071,7 +1804,6 @@ fn power_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut
                             fb.report(d.set_performance_state(on), || on_off(title, on));
                         }
                         ui.add_space(8.0);
-                        ui.spacing_mut().slider_width = (ui.available_width() - 95.0).clamp(90.0, 210.0);
                         ui.add_enabled_ui(st.performance_state, |ui| {
                             let cur = st.performance_minutes.clamp(1, 30) as i32;
                             if let Some(m) = committed_slider(ui, s, "perf_min", cur, 1..=30, tr(" min", " phút")) {
@@ -2205,16 +1937,16 @@ fn battery_card(ui: &mut Ui, st: &MouseState) {
     };
     w::section_head(ui, tr("Battery", "Pin"), None);
     w::card(ui, |ui| {
-        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
-            draw_battery(ui, st.battery_level, color, st.battery_charging);
-            ui.add_space(18.0);
+            big_figure(ui, &st.battery_level.to_string(), "%");
+            ui.add_space(12.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    big_figure(ui, &st.battery_level.to_string(), "%");
-                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let link = if st.battery_charging && st.is_wired { tr(" (cable)", " (qua cáp)") } else { "" };
+                    ui.label(w::strong(&format!("{label}{link}"), 14.5));
                     let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     let c = if resp.hovered() { pal::TEXT } else { pal::FAINT };
                     w_icon(ui.painter(), rect, Icon::Info, c);
@@ -2243,27 +1975,25 @@ fn battery_card(ui: &mut Ui, st: &MouseState) {
                     });
                 });
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    w::dot(ui, color);
-                    let link = if st.battery_charging && st.is_wired { tr(" (cable)", " (qua cáp)") } else { "" };
-                    ui.label(RichText::new(format!("{label}{link}")).color(pal::TEXT));
-                    if st.battery_has_voltage && st.battery_voltage_mv > 0 {
-                        ui.label(w::muted(format!("·  {} V", volts(st.battery_voltage_mv))))
-                            .on_hover_text(tr(
-                                "Battery voltage: about 4.1 V when full, nearly empty below 3.4 V. Higher than normal while charging.",
-                                "Điện áp pin: khoảng 4,1 V khi đầy, gần cạn khi dưới 3,4 V. Cao hơn bình thường lúc đang sạc.",
-                            ));
-                    } else if let Some(mins) = st.charge_remaining_min {
-                        if st.battery_charging {
-                            ui.label(w::muted(
-                                tr("·  ~{m} min to full", "·  còn ~{m} phút đầy").replace("{m}", &mins.to_string()),
-                            ));
-                        }
-                    }
-                });
+                if st.battery_has_voltage && st.battery_voltage_mv > 0 {
+                    ui.label(w::muted(format!("{} V", volts(st.battery_voltage_mv)))).on_hover_text(tr(
+                        "Battery voltage: about 4.1 V when full, nearly empty below 3.4 V. Higher than normal while charging.",
+                        "Điện áp pin: khoảng 4,1 V khi đầy, gần cạn khi dưới 3,4 V. Cao hơn bình thường lúc đang sạc.",
+                    ));
+                } else if let (true, Some(mins)) = (st.battery_charging, st.charge_remaining_min) {
+                    ui.label(w::muted(tr("About {m} min to full", "Còn khoảng {m} phút nữa đầy").replace("{m}", &mins.to_string())));
+                }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(10.0);
+        battery_meter(ui, st.battery_level, color, st.battery_charging);
+        if st.battery_charging && st.battery_has_voltage {
+            ui.add_space(10.0);
+            ui.label(w::small_muted(tr(
+                "The voltage reads high while charging, so this number can be more than what is really in the battery. It settles a few minutes after you unplug.",
+                "Khi đang sạc, điện áp đo được cao hơn thật nên số này có thể nhiều hơn lượng pin thực. Rút sạc vài phút thì số mới ổn định.",
+            )));
+        }
     });
     ui.add_space(22.0);
 }
@@ -2282,29 +2012,28 @@ fn big_figure(ui: &mut Ui, value: &str, unit: &str) {
     p.galley(pos2(x2, rect.top() + b_big - b_small), small, pal::MUTED);
 }
 
-/// Battery drawn as ten cells, lit up to the charge level, like a charger's display.
-fn draw_battery(ui: &mut Ui, level: u8, color: Color32, charging: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(112.0, 52.0), Sense::hover());
-    let body = Rect::from_min_size(rect.min, vec2(104.0, 52.0));
-    let nub = Rect::from_min_size(rect.min + vec2(106.0, 17.0), vec2(5.0, 18.0));
+/// The charge as twenty cells across the card, like a charger's display.
+fn battery_meter(ui: &mut Ui, level: u8, color: Color32, charging: bool) {
+    const CELLS: usize = 20;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let p = ui.painter();
-    let frame = Color32::from_rgb(84, 88, 98);
-    p.rect(body, CornerRadius::same(10), pal::WELL, Stroke::new(2.0_f32, frame), StrokeKind::Inside);
-    p.rect_filled(nub, CornerRadius::same(2), frame);
-    let inner = body.shrink(6.0);
-    let cells = 10;
-    let gap = 2.0;
-    let cw = (inner.width() - gap * (cells as f32 - 1.0)) / cells as f32;
-    let lit = ((level.min(100) as f32) / 10.0).ceil() as usize;
-    for i in 0..cells {
-        let r = Rect::from_min_size(pos2(inner.left() + i as f32 * (cw + gap), inner.top()), vec2(cw, inner.height()));
-        let c = if i < lit { color } else { Color32::from_rgb(30, 32, 37) };
-        p.rect_filled(r, CornerRadius::same(2), c);
+    let gap = 3.0;
+    let cell_w = (rect.width() - gap * (CELLS as f32 - 1.0)) / CELLS as f32;
+    let lit = level.min(100) as f32 / 100.0 * CELLS as f32;
+    for i in 0..CELLS {
+        let cell = Rect::from_min_size(pos2(rect.left() + i as f32 * (cell_w + gap), rect.top()), vec2(cell_w, rect.height()));
+        p.rect_filled(cell, CornerRadius::same(4), pal::CONTROL);
+        // The last lit cell fills only as far as the charge goes.
+        let part = (lit - i as f32).clamp(0.0, 1.0);
+        if part > 0.0 {
+            let fill = Rect::from_min_size(cell.min, vec2((cell_w * part).max(2.0), cell.height()));
+            p.rect_filled(fill, CornerRadius::same(4), color.gamma_multiply(0.62 + 0.38 * i as f32 / lit.max(1.0)));
+        }
     }
     if charging {
-        let c = body.center();
-        p.circle_filled(c, 13.0, Color32::from_black_alpha(140));
-        w_icon(p, Rect::from_center_size(c, vec2(18.0, 18.0)), Icon::Bolt, Color32::WHITE);
+        let at = ((lit.floor() as usize).min(CELLS - 1)) as f32;
+        let c = pos2(rect.left() + (at + 0.5) * (cell_w + gap) - gap * 0.5, rect.center().y);
+        w_icon(p, Rect::from_center_size(c, vec2(17.0, 17.0)), Icon::Bolt, pal::TEXT);
     }
 }
 
@@ -2406,7 +2135,7 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.label(w::overline(tr("Wireless receiver pairing", "Ghép đôi đầu thu không dây")));
+            ui.label(w::heading(tr("Wireless receiver pairing", "Ghép đôi đầu thu không dây")));
             ui.label(w::small_muted(tr(
                 "Put the mouse into pairing mode (hold Left + Middle + Right for 3 s), then press Start pairing.",
                 "Đưa chuột vào chế độ ghép đôi (giữ Trái + Giữa + Phải trong 3 giây), rồi bấm Bắt đầu ghép đôi.",
@@ -2428,7 +2157,7 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(w::overline(tr("Factory reset", "Khôi phục cài đặt gốc")));
+        ui.label(w::heading(tr("Factory reset", "Khôi phục cài đặt gốc")));
         ui.label(w::small_muted(tr(
             "Puts DPI, buttons, macros and every other setting on the mouse back to factory defaults. This can't be undone.",
             "Đưa DPI, nút bấm, macro và mọi cài đặt trên chuột về mặc định của nhà sản xuất. Không thể hoàn tác.",

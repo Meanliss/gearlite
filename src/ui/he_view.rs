@@ -194,9 +194,9 @@ pub fn show(
         s.confirm_calibrate = true;
     }
 
-    egui::ScrollArea::vertical().id_salt("he").auto_shrink([false, false]).show(ui, |ui| {
+    w::page_scroll(ui, "he", |ui| {
         ui.horizontal(|ui| {
-            ui.label(w::overline(tr("Presets", "Mẫu có sẵn")));
+            ui.label(w::heading(tr("Presets", "Mẫu có sẵn")));
             ui.add_space(4.0);
             for p in [Preset::Typing, Preset::Balanced, Preset::Gaming] {
                 if w::choice_chip(ui, p.matches(&s.profile), p.label()).on_hover_text(p.hint()).clicked() {

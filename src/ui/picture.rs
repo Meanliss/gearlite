@@ -486,13 +486,14 @@ impl Drawing {
         let edge = if light > 0.45 { mix(0.72, 0.0) } else { mix(1.1, 0.13) };
 
         // Shadow on the desk.
-        for (i, a) in [(3.0, 26u8), (2.0, 30), (1.0, 34)] {
-            let pts: Vec<Pos2> = self.outline(0.010 * i).iter().map(|q| *q + vec2(0.0, 0.014 * h)).collect();
+        for i in (1..=9).rev() {
+            let (i, a) = (i as f32, 5 + 3 * (9 - i) as u8);
+            let pts: Vec<Pos2> = self.outline(0.0045 * i).iter().map(|q| *q + vec2(0.0, 0.012 * h)).collect();
             p.add(Shape::Path(egui::epaint::PathShape {
                 points: pts,
                 closed: true,
                 fill: Color32::TRANSPARENT,
-                stroke: Stroke::new(0.022 * h, Color32::from_black_alpha(a).gamma_multiply(opacity)).into(),
+                stroke: Stroke::new(0.011 * h, Color32::from_black_alpha(a).gamma_multiply(opacity)).into(),
             }));
         }
         // Side buttons stick out from under the shell.
@@ -536,17 +537,23 @@ impl Drawing {
         // Wheel in its well, with ribs.
         let round = |r: f32| egui::CornerRadius::same((r * h).clamp(1.0, 24.0) as u8);
         p.rect_filled(wheel.expand(0.008 * h), round(0.022), Color32::from_rgb(10, 10, 12).gamma_multiply(opacity));
-        let (wheel_c, rib) = if light > 0.45 {
-            (Color32::from_rgb(52, 54, 60), Color32::from_rgb(24, 25, 28))
-        } else {
-            (Color32::from_rgb(92, 95, 104), Color32::from_rgb(40, 42, 47))
-        };
-        p.rect_filled(wheel, round(0.018), wheel_c.gamma_multiply(opacity));
+        let rubber = if light > 0.45 { 62.0 } else { 104.0 };
         if h > 110.0 {
-            for i in 1..11 {
-                let y = wheel.top() + wheel.height() * i as f32 / 11.0;
-                p.hline(wheel.x_range().shrink(1.0), y, Stroke::new(1.0_f32, rib.gamma_multiply(opacity)));
+            // Ribs that catch the light in the middle of the roll and turn away at its ends.
+            let n = 13;
+            let step = wheel.height() / n as f32;
+            for i in 0..n {
+                let across = ((i as f32 + 0.5) / n as f32 * std::f32::consts::PI).sin();
+                let g = (rubber * (0.28 + 0.72 * across)) as u8;
+                let rib = Rect::from_min_size(
+                    pos2(wheel.left(), wheel.top() + i as f32 * step),
+                    vec2(wheel.width(), step * 0.62),
+                )
+                .shrink2(vec2((1.0 - across) * wheel.width() * 0.10, 0.0));
+                p.rect_filled(rib, egui::CornerRadius::same(1), Color32::from_gray(g).gamma_multiply(opacity));
             }
+        } else {
+            p.rect_filled(wheel, round(0.018), Color32::from_gray(rubber as u8).gamma_multiply(opacity));
         }
     }
 }

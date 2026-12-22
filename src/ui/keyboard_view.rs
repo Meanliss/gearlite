@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 
 use crate::keyboard::keycodes::{KEY_DEFS, KeyCategory, KeyDef, short_label};
-use crate::keyboard::qmk_via::{QmkLightingKind, QmkState, QmkViaDriver};
+use crate::keyboard::qmk_via::{QmkLightingKind, QmkLightingState, QmkState, QmkViaDriver};
 
 use super::Prefs;
 use super::i18n::tr;
@@ -374,7 +374,7 @@ pub fn show(
         ui.ctx().request_repaint_after(wait);
     }
 
-    egui::ScrollArea::vertical().id_salt(("kb", s.tab)).auto_shrink([false, false]).show(ui, |ui| match s.tab {
+    w::page_scroll(ui, ("kb", s.tab), |ui| match s.tab {
         KbTab::Keymap => keymap_tab(ui, d, s, fb),
         KbTab::Macros => macros_tab(ui, d, s, fb),
         KbTab::Lighting => lighting_tab(ui, d, s, fb),
@@ -506,7 +506,7 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
             ui.add(
                 egui::TextEdit::singleline(&mut s.search)
                     .hint_text(tr("Search keys…", "Tìm phím…"))
-                    .margin(egui::Margin::symmetric(8, 5))
+                    .margin(w::FIELD_PAD)
                     .desired_width(170.0),
             );
             if !s.search.is_empty()
@@ -584,7 +584,7 @@ fn keymap_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("0x");
-                let r = ui.add(egui::TextEdit::singleline(&mut s.raw_hex).hint_text("7C16").desired_width(70.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut s.raw_hex).margin(w::FIELD_PAD).hint_text("7C16").desired_width(70.0));
                 let enter = has_selection && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.add_enabled(has_selection, egui::Button::new(tr("Assign", "Gán"))).clicked() || enter {
                     match u16::from_str_radix(s.raw_hex.trim().trim_start_matches("0x"), 16) {
@@ -645,7 +645,18 @@ fn undo_last(d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &mut Feedback) {
     }
 }
 
-/// Draw the keyboard. Returns the key the user clicked, if any.
+/// The light the keyboard is set to: its colour, and how strong (0..=1).
+fn board_light(l: &QmkLightingState) -> (Color32, f32) {
+    let on = l.kind != QmkLightingKind::None && l.effect != 0;
+    let color = if l.kind == QmkLightingKind::Backlight {
+        Color32::WHITE
+    } else {
+        Color32::from(egui::ecolor::Hsva::new(l.hue as f32 / 255.0, l.sat as f32 / 255.0, 1.0, 1.0))
+    };
+    (color, if on { l.brightness as f32 / 255.0 } else { 0.0 })
+}
+
+/// Draw the keyboard, lit by its own light. Returns the key the user clicked, if any.
 /// `seen` switches to tester mode (pressed keys light up, keys pressed before stay outlined).
 fn draw_keyboard(
     ui: &mut Ui,
@@ -662,8 +673,8 @@ fn draw_keyboard(
     let tester = seen.is_some();
     let max_x = layout.iter().map(|k| k.x + k.w).fold(1.0f32, f32::max);
     let max_y = layout.iter().map(|k| k.y + k.h).fold(1.0f32, f32::max);
-    let avail_w = (ui.available_width() - 34.0).max(260.0);
-    let unit = (avail_w / max_x).clamp(24.0, 50.0);
+    let avail_w = (ui.available_width() - 38.0).max(260.0);
+    let unit = (avail_w / max_x).clamp(24.0, 58.0);
     let size = Vec2::new(max_x * unit + 16.0, max_y * unit + 16.0);
     let mut clicked = None;
 
@@ -677,15 +688,26 @@ fn draw_keyboard(
                 .id_salt(("kb_board_h", tester))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let origin = rect.min + Vec2::new(8.0, 8.0);
-                    let painter = ui.painter_at(rect);
+                    // In the middle of the case when there is room to spare.
+                    let room = Vec2::new(size.x.max(ui.available_width()), size.y);
+                    let (rect, _) = ui.allocate_exact_size(room, Sense::hover());
+                    let origin = rect.min + Vec2::new((room.x - size.x) * 0.5 + 8.0, 8.0);
+                    let painter = ui.painter_at(rect.expand(10.0));
+                    let (light, strength) = board_light(&st.lighting);
+                    // Fades out before the edge of the case, wide boards included.
+                    let radius = Vec2::new((size.x * 0.62).min(room.x * 0.5 + 8.0), size.y * 0.85);
+                    super::stage::glow(&painter, rect.center(), radius, light, 0.50 * strength);
+                    // Underglow only shines from below; the others have a light under each key.
+                    let per_key = if st.lighting.kind == QmkLightingKind::RgbLight { 0.0 } else { 0.15 * strength };
+                    let halo = light.gamma_multiply(per_key).additive();
                     let font_size = if unit < 32.0 {
                         9.5
                     } else if unit < 42.0 {
                         11.0
-                    } else {
+                    } else if unit < 52.0 {
                         12.5
+                    } else {
+                        13.5
                     };
                     for k in layout {
                         let gap = 3.0;
@@ -720,35 +742,37 @@ fn draw_keyboard(
                         let (skirt, top) = if pressed {
                             (Color32::from_rgb(28, 120, 80), pal::OK)
                         } else if is_sel {
-                            (Color32::from_rgb(24, 44, 82), Color32::from_rgb(38, 66, 116))
+                            (pal::FAINT, pal::ACCENT)
                         } else if was_seen {
                             (Color32::from_rgb(22, 46, 36), Color32::from_rgb(30, 64, 49))
                         } else if hovered {
-                            (Color32::from_rgb(40, 43, 50), Color32::from_rgb(62, 66, 75))
+                            (pal::CONTROL, pal::RAISED)
                         } else if dim {
-                            (Color32::from_rgb(24, 26, 30), Color32::from_rgb(31, 33, 38))
+                            (Color32::from_rgb(23, 24, 28), Color32::from_rgb(33, 35, 40))
                         } else {
-                            (Color32::from_rgb(31, 33, 38), Color32::from_rgb(45, 48, 55))
+                            (Color32::from_rgb(30, 32, 37), Color32::from_rgb(49, 52, 59))
                         };
+                        if per_key > 0.0 {
+                            painter.rect_filled(krect.expand(3.0), CornerRadius::same(10), halo);
+                            painter.rect_filled(krect.expand(1.5), CornerRadius::same(8), halo);
+                        }
                         painter.rect_filled(krect, CornerRadius::same(7), skirt);
                         let face = Rect::from_min_max(
                             krect.min + Vec2::new(2.5, 1.5),
                             krect.max - Vec2::new(2.5, 4.5),
                         );
                         painter.rect_filled(face, CornerRadius::same(5), top);
-                        if is_sel {
-                            painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
-                        } else if !tester && resp.has_focus() {
+                        if !tester && !is_sel && resp.has_focus() {
                             painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
                         } else if was_seen && !pressed {
                             painter.rect_stroke(krect, CornerRadius::same(7), Stroke::new(1.0_f32, pal::OK.gamma_multiply(0.7)), StrokeKind::Inside);
                         }
                         let text_col = if pressed {
                             Color32::from_rgb(8, 30, 20)
+                        } else if is_sel {
+                            pal::ON_ACCENT
                         } else if dim {
                             pal::FAINT
-                        } else if is_sel {
-                            Color32::WHITE
                         } else {
                             pal::TEXT
                         };
@@ -852,7 +876,7 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                 .collect();
             egui::Grid::new("kb_macros").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (i, m) in d.state.macros.iter_mut().enumerate() {
-                    ui.label(w::display(format!("M{i}"), 15.0).color(pal::MUTED));
+                    ui.label(w::muted(format!("M{i}")));
                     if raw_flags[i] {
                         ui.label(w::small_muted(tr(
                             "Contains key actions — edit this one in VIA.",
@@ -861,6 +885,7 @@ fn macros_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: &m
                     } else {
                         ui.add(
                             egui::TextEdit::singleline(m)
+                                .margin(w::FIELD_PAD)
                                 .desired_width(width)
                                 .hint_text(tr("Empty", "Trống")),
                         );
@@ -931,6 +956,10 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
         QmkLightingKind::RgbMatrix => tr("Per-key RGB", "RGB từng phím"),
         QmkLightingKind::None => "",
     };
+
+    // The keyboard in the light it is set to, changing along with the controls below.
+    draw_keyboard(ui, &d.state, 0, None, Some(&[]));
+    ui.add_space(18.0);
 
     let throttle_ready = s
         .last_lighting_send
@@ -1007,7 +1036,6 @@ fn lighting_tab(ui: &mut Ui, d: &mut QmkViaDriver, s: &mut KeyboardUiState, fb: 
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(90.0, 220.0);
                 let (mut hue, mut sat) = (l.hue, l.sat);
                 let hue_ramp = |f: f32| Color32::from(egui::ecolor::Hsva::new(f, 1.0, 1.0, 1.0));
                 let h0 = l.hue as f32 / 255.0;
@@ -1250,7 +1278,7 @@ fn sub_heading(ui: &mut Ui, title: &str, info: Option<&str>) {
     ui.separator();
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(w::overline(title));
+        ui.label(w::heading(title));
         if let Some(i) = info {
             w::info_icon(ui, i);
         }

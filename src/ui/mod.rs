@@ -1,10 +1,14 @@
 pub mod demo;
+pub mod dpi_ruler;
 pub mod he_view;
 pub mod i18n;
 pub mod icons;
+#[cfg(test)]
+mod interaction_tests;
 pub mod keyboard_view;
 pub mod mouse_view;
 pub mod picture;
+pub mod stage;
 pub mod widgets;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -20,7 +24,7 @@ use crate::platform;
 use crate::win_hid::HidApi;
 
 use i18n::{Lang, tr};
-use widgets::{self as w, Feedback, Icon, ListItem, pal};
+use widgets::{self as w, Feedback, Icon, RailItem, pal};
 
 /// How often the mouse battery is read while the window is open (same as VHUB).
 const BATTERY_POLL: Duration = Duration::from_secs(5);
@@ -561,163 +565,102 @@ impl GearLiteApp {
         }
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) -> bool {
+    /// Narrow rail at the left edge: one place per device, scanning and settings at the bottom.
+    fn rail(&mut self, ctx: &egui::Context) -> bool {
         let mut scan = false;
         egui::SidePanel::left("nav")
             .resizable(false)
-            .exact_width(236.0)
+            .show_separator_line(false)
+            .exact_width(88.0)
             .frame(
                 egui::Frame::new()
                     .fill(pal::SIDEBAR)
-                    .inner_margin(Margin { left: 12, right: 12, top: 20, bottom: 14 }),
+                    .inner_margin(Margin { left: 8, right: 8, top: 16, bottom: 10 }),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    w::brand_logo(ui, 28.0);
-                    ui.add_space(3.0);
-                    ui.label(w::display("GearLite", 21.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.vertical_centered(|ui| {
+                    w::brand_logo(ui, 30.0).on_hover_text("GearLite");
                     if self.demo {
-                        ui.add_space(2.0);
-                        egui::Frame::new()
-                            .stroke(egui::Stroke::new(1.0_f32, pal::BORDER))
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("DEMO")
-                                        .family(w::display_family())
-                                        .size(10.5)
-                                        .extra_letter_spacing(0.8)
-                                        .color(pal::MUTED),
-                                );
-                            });
+                        ui.label(RichText::new("DEMO").family(w::display_family()).size(11.0).color(pal::MUTED));
                     }
                 });
-                ui.add_space(26.0);
-
-                let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
-                    ui.add_space(8.0);
-                    ui.label(w::overline(tr("Devices", "Thiết bị")).size(11.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(2.0);
-                        if scanning {
-                            ui.add_space(5.0);
-                            ui.add(egui::Spinner::new().size(14.0).color(pal::MUTED))
-                                .on_hover_text(tr("Looking for devices…", "Đang tìm thiết bị…"));
-                        } else if w::icon_button_sized(
-                            ui,
-                            Icon::Refresh,
-                            tr(
-                                "Scan again for plugged-in mice and keyboards",
-                                "Quét lại chuột và bàn phím đang cắm vào máy",
-                            ),
-                            26.0,
-                        )
-                        .clicked()
-                        {
-                            scan = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(12.0);
                 self.nav_device(ui, Page::Mouse);
                 self.nav_device(ui, Page::Keyboard);
                 if self.he_visible() {
                     self.nav_device(ui, Page::HallEffect);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let lang_w = 80.0;
-                        let item_w = ui.available_width() - lang_w - 6.0;
-                        ui.allocate_ui(egui::vec2(item_w, 38.0), |ui| {
-                            let item = ListItem {
-                                icon: Some(Icon::Gear),
-                                selected: self.page == Page::Settings,
-                                ..ListItem::new(tr("Settings", "Cài đặt"))
-                            };
-                            if w::list_item(ui, item).clicked() {
-                                self.go(Page::Settings);
-                            }
-                        });
-                        let opts = [(Lang::Vi, "VI"), (Lang::En, "EN")];
-                        if let Some(l) = w::segmented(ui, Some(self.prefs.lang()), &opts) {
-                            self.set_lang(l);
-                        }
-                    });
-                    ui.add_space(6.0);
-                    let y = ui.cursor().bottom();
-                    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0_f32, pal::LINE));
-                    ui.add_space(8.0);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let item = RailItem {
+                        icon: Icon::Gear,
+                        label: tr("Settings", "Cài đặt"),
+                        dot: None,
+                        battery: None,
+                        selected: self.page == Page::Settings,
+                        idle: false,
+                    };
+                    if w::rail_item(ui, item).clicked() {
+                        self.go(Page::Settings);
+                    }
+                    if self.scanning() {
+                        let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+                        let spinner = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+                        egui::Spinner::new().color(pal::MUTED).paint_at(ui, spinner);
+                        r.on_hover_text(tr("Looking for devices…", "Đang tìm thiết bị…"));
+                    } else {
+                        let tip = tr(
+                            "Scan for devices: look again for plugged-in mice and keyboards",
+                            "Quét lại thiết bị: tìm lại chuột và bàn phím đang cắm vào máy",
+                        );
+                        scan = w::icon_button_sized(ui, Icon::Refresh, tip, 40.0).clicked();
+                    }
                 });
             });
         scan
     }
 
+    fn scanning(&self) -> bool {
+        self.scan_rx.is_some() || self.relink_rx.is_some()
+    }
+
     fn nav_device(&mut self, ui: &mut egui::Ui, page: Page) {
-        let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
-        let offline = |scanning: bool| {
-            if scanning {
-                (tr("Looking…", "Đang tìm…").to_string(), pal::FAINT)
-            } else {
-                (tr("Not connected", "Chưa kết nối").to_string(), pal::FAINT)
-            }
-        };
-        let (title, (sub, dot), badge) = match page {
-            Page::Mouse => {
-                let st = &self.mouse.state;
-                let sub = if st.connected {
-                    (st.product_name.clone(), if st.online { pal::OK } else { pal::WARN })
-                } else {
-                    offline(scanning)
-                };
-                let badge = if st.connected && !st.online {
-                    Some((tr("Asleep", "Đang ngủ").to_string(), Some(pal::WARN)))
-                } else {
-                    None
-                };
-                (tr("Mouse", "Chuột"), sub, badge)
-            }
+        let mouse = &self.mouse.state;
+        let (icon, label, name) = match page {
+            Page::Mouse => (Icon::Mouse, tr("Mouse", "Chuột"), mouse.connected.then_some(&mouse.product_name)),
             Page::Keyboard => {
                 let st = &self.qmk.state;
-                let sub = if st.connected { (st.product_name.clone(), pal::OK) } else { offline(scanning) };
-                (tr("Keyboard", "Bàn phím"), sub, None)
+                (Icon::Keyboard, tr("Keyboard", "Bàn phím"), st.connected.then_some(&st.product_name))
             }
             Page::HallEffect => {
-                let sub = if self.sparklink.state.connected {
-                    (self.sparklink.state.product_name.clone(), pal::OK)
-                } else if self.qmk.state.connected && self.prefs.qmk_he_enabled {
-                    (self.qmk.state.product_name.clone(), pal::OK)
+                let (he, qmk) = (&self.sparklink.state, &self.qmk.state);
+                let name = if he.connected {
+                    Some(&he.product_name)
                 } else {
-                    offline(scanning)
+                    (qmk.connected && self.prefs.qmk_he_enabled).then_some(&qmk.product_name)
                 };
-                (tr("HE keyboard", "Bàn phím HE"), sub, None)
+                (Icon::KeyboardHe, tr("HE keys", "Phím từ"), name)
             }
             Page::Settings => return,
         };
-        let icon = match page {
-            Page::Mouse => Icon::Mouse,
-            Page::HallEffect => Icon::KeyboardHe,
-            _ => Icon::Keyboard,
+        let asleep = page == Page::Mouse && !mouse.online;
+        let tip = match name {
+            Some(n) if asleep => format!("{n}\n{}", tr("Asleep", "Đang ngủ")),
+            Some(n) if page == Page::Mouse => format!("{n}\n{}", mouse_view::battery_text(mouse)),
+            Some(n) => n.clone(),
+            None if self.scanning() => tr("Looking…", "Đang tìm…").into(),
+            None => tr("Not connected", "Chưa kết nối").into(),
         };
-        let m = &self.mouse.state;
-        let battery = (page == Page::Mouse && m.connected && m.online).then(|| mouse_view::battery_badge(m));
-        let item = ListItem {
-            icon: Some(icon),
-            subtitle: Some(&sub),
-            dot: Some(dot),
-            badge: badge.as_ref().map(|b| b.0.as_str()),
-            badge_color: badge.as_ref().and_then(|b| b.1),
-            battery,
+        let item = RailItem {
+            icon,
+            label,
+            dot: name.map(|_| if asleep { pal::WARN } else { pal::OK }),
+            battery: (page == Page::Mouse && mouse.connected && mouse.online).then(|| mouse_view::battery_badge(mouse)),
             selected: self.page == page,
-            ..ListItem::new(title)
+            idle: name.is_none(),
         };
-        if w::list_item(ui, item).clicked() {
+        if w::rail_item(ui, item).on_hover_text(tip).clicked() {
             self.go(page);
         }
     }
@@ -725,9 +668,9 @@ impl GearLiteApp {
     fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         w::page_header(ui, tr("Settings", "Cài đặt"), None, |_| {});
         ui.add_space(8.0);
-        egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
+        w::page_scroll(ui, "settings", |ui| {
             w::section(ui, tr("Display", "Hiển thị"), None, |ui| {
-                w::setting_row(ui, tr("Language", "Ngôn ngữ"), None, |ui| {
+                w::setting_row(ui, tr("Language · Ngôn ngữ", "Ngôn ngữ · Language"), None, |ui| {
                     let opts = [(Lang::Vi, "Tiếng Việt"), (Lang::En, "English")];
                     if let Some(l) = w::segmented(ui, Some(self.prefs.lang()), &opts) {
                         self.set_lang(l);
@@ -888,24 +831,25 @@ impl eframe::App for GearLiteApp {
             self.applied_zoom = zoom;
         }
 
-        let mut scan = self.sidebar(ctx);
+        let mut scan = self.rail(ctx);
+        if self.page == Page::Mouse && self.mouse.state.connected {
+            stage::show(ctx, &mut self.mouse, &mut self.mouse_ui, &mut self.fb);
+        }
 
+        // Long lines are hard to read, so on wide windows the page stays in the middle.
+        const PAGE_W: f32 = 980.0;
+        let side = ((ctx.available_rect().width() - PAGE_W) * 0.5).clamp(26.0, 120.0) as i8;
         let hint = self.page_hint();
         egui::TopBottomPanel::bottom("notice")
-            .show_separator_line(true)
-            .frame(egui::Frame::new().fill(pal::SIDEBAR).inner_margin(Margin::symmetric(18, 7)))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal::BG).inner_margin(Margin { left: side, right: side - 6, top: 6, bottom: 10 }))
             .show(ctx, |ui| w::notice_bar(ui, &mut self.fb, hint));
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(pal::BG)
-                    .inner_margin(Margin { left: 28, right: 20, top: 20, bottom: 6 }),
-            )
+            .frame(egui::Frame::new().fill(pal::BG).inner_margin(Margin { left: side, right: side - 6, top: 18, bottom: 0 }))
             .show(ctx, |ui| {
-                // Long lines are hard to read on wide windows.
-                ui.set_max_width(ui.available_width().min(980.0));
-                let scanning = self.scan_rx.is_some() || self.relink_rx.is_some();
+                ui.set_max_width(ui.available_width().min(PAGE_W));
+                let scanning = self.scanning();
                 match self.page {
                     Page::Mouse => mouse_view::show(ui, &mut self.mouse, &mut self.mouse_ui, &mut self.fb, scanning, &mut scan),
                     Page::Keyboard => keyboard_view::show(

@@ -81,7 +81,7 @@ fn main() -> eframe::Result<()> {
     };
     let viewport = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([1040.0, 700.0])
+        .with_inner_size([1120.0, 740.0])
         .with_icon(Arc::new(icon_data));
     // On Windows, `egui-winit` freezes `min_inner_size` in startup physical pixels; our
     // Win32 subclass in `platform::install_multimonitor_window_fix` enforces it per-DPI.

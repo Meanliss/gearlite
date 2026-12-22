@@ -263,6 +263,25 @@ mod tour {
                 a.mouse = crate::mouse::VgnMouseDriver::new();
                 a.mouse_ui.unsupported = Some("VGN Dragonfly 3 Pro");
             }),
+            ("26_small_dpi", |a| {
+                a.set_lang(Lang::Vi);
+                a.load_demo();
+                a.go(Page::Mouse);
+                a.mouse_ui.tab = MouseTab::Dpi;
+                // Levels close together, and one that sets the light to red.
+                let st = &mut a.mouse.state;
+                for (level, v) in [800, 850, 1000, 26_000].into_iter().enumerate() {
+                    (st.dpis[level].x, st.dpis[level].y) = (v, v);
+                }
+                st.current_dpi_stage = 0;
+            }),
+            ("27_small_buttons", |a| a.mouse_ui.tab = MouseTab::Buttons),
+            ("28_small_power", |a| a.mouse_ui.tab = MouseTab::Power),
+            ("29_wide_dpi", |a| {
+                a.load_demo();
+                a.go(Page::Mouse);
+                a.mouse_ui.tab = MouseTab::Dpi;
+            }),
         ]
     }
 
@@ -279,6 +298,8 @@ mod tour {
 
         pub(in crate::ui) fn tour_tick(&mut self, ctx: &egui::Context) {
             let Some(mut tour) = self.tour.take() else { return };
+            // Every picture shows the finished state, not the middle of a transition.
+            ctx.style_mut(|s| s.animation_time = 0.0);
             let steps = steps();
 
             let shot = ctx.input(|i| {
@@ -307,11 +328,16 @@ mod tour {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if !tour.waiting {
-                let small = steps[tour.step].0.contains("small_window");
+                let name = steps[tour.step].0;
+                let (small, wide) = (name.contains("small"), name.contains("wide"));
                 if tour.frame == 0 {
                     (steps[tour.step].1)(self);
                     // The smallest size the window allows, to check that nothing is cut off.
-                    let size = if small { egui::vec2(880.0, 580.0) } else { egui::vec2(1040.0, 700.0) };
+                    let size = match (small, wide) {
+                        (true, _) => egui::vec2(880.0, 580.0),
+                        (_, true) => egui::vec2(1500.0, 800.0),
+                        _ => egui::vec2(1120.0, 740.0),
+                    };
                     if ctx.screen_rect().size() != size {
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     }
@@ -326,7 +352,7 @@ mod tour {
                 if hidden {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     tour.frame = 1;
-                } else if tour.frame >= if small { 20 } else { 5 } && !self.mouse_ui.pictures.loading() {
+                } else if tour.frame >= if small || wide { 20 } else { 5 } && !self.mouse_ui.pictures.loading() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                     tour.waiting = true;
                 }

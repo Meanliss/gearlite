@@ -30,7 +30,8 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             FindWindowW, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, PostMessageW,
-            SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO,
+            SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO,
+            SPI_GETCLIENTAREAANIMATION,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOWPOS,
             WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
         },
@@ -59,6 +60,20 @@ pub fn system_prefers_vietnamese() -> bool {
 #[cfg(windows)]
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// False when "Animation effects" is turned off in Windows' accessibility settings.
+pub fn animations_enabled() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let mut on: i32 = 1;
+        let ok = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+        ok == 0 || on != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 /// Ask Windows to trim unused pages from this process's working set.

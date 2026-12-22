@@ -44,10 +44,10 @@ Supports **Compx/JmServe**, **BitMouse/NearLink**, **Holtek**, **HeChi**, and **
 
 | | |
 |---|---|
-| **DPI** | Up to 8 levels shown as cards — click one to use it. Sensor-exact encoding for all ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
+| **DPI** | Up to 8 levels on one ruler — drag a level to change it, click it to use it, or type the exact number. Sensor-exact encoding for all ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
 | **Polling rate** | 125 Hz – 8000 Hz (limited automatically to what the current connection supports). |
-| **Picture of your mouse** | The mouse you are holding, in its own colour, in the header, on the Buttons tab and under *About this mouse*. VGN models use the product photo of VGN VHUB when that is installed (see [Mouse pictures](#mouse-pictures)); every other mouse gets a drawing, and you can choose a picture of your own. |
-| **Buttons** | Click a button on the picture of the mouse (or in the numbered list beside it) and pick its new job from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, DPI while held (on VGN mice that have it), keyboard / media shortcuts including any Ctrl / Shift / Alt / Win combination you build yourself, profile and polling-rate switch, disable. Only functions the connected mouse really has are offered. |
+| **Picture of your mouse** | The mouse you are holding, in its own colour, large beside every setting and lit by the colour of the DPI level in use. VGN models use the product photo of VGN VHUB when that is installed (see [Mouse pictures](#mouse-pictures)); every other mouse gets a drawing, and you can choose a picture of your own. |
+| **Buttons** | Click a button on the picture of the mouse from any tab (or in the numbered list beside it) and pick its new job from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, DPI while held (on VGN mice that have it), keyboard / media shortcuts including any Ctrl / Shift / Alt / Win combination you build yourself, profile and polling-rate switch, disable. Only functions the connected mouse really has are offered. |
 | **Macros** | Build onboard macros by typing text or picking keys; repeat-count, hold-to-repeat, or press-to-toggle modes; saved to the mouse. |
 | **Sensor & pro tuning** | Standard & Ultimate 11-level LOD (`0.7–1.7 mm`), Motion Sync, angle snapping, ripple control, 13K (NearLink) / 20K FPS competitive modes, sensor angle (`-30°..+30°`), debounce time, **Fast Trigger L/R**, **Scroll Bhop / Reverse / Debounce**, **Sensor Center Point V1/V2**, **Dynamic Sensitivity**, and **180° Turn-Around**. |
 | **Lighting** | DPI indicator LED, Receiver / 8K dongle LED modes & RGB, mouse accent / decoration LED. |
@@ -218,13 +218,16 @@ gearlite/
     │   ├── qmk_via.rs          # QMK/VIA Raw HID driver + VIA JSON loader
     │   └── sparklink_he.rs     # Sparklink / VGN Hall Effect driver
     └── ui/
-        ├── mod.rs              # App shell: sidebar, background scanning, preferences, Settings
+        ├── mod.rs              # App shell: device rail, background scanning, preferences, Settings
         ├── widgets.rs          # Theme, fonts, rows, chips, dialogs, notice bar
         ├── i18n.rs             # English / Vietnamese strings
         ├── mouse_view.rs       # Mouse pages
+        ├── stage.rs            # The mouse at the left of its pages: picture, light, live numbers
+        ├── dpi_ruler.rs        # All DPI levels on one draggable ruler
         ├── picture.rs          # Picture of the mouse: VHUB photo, your own, or the drawing
         ├── keyboard_view.rs    # Keyboard pages
         ├── he_view.rs          # Hall Effect page
+        ├── interaction_tests.rs # Dragging and clicking, tested without a window
         └── demo.rs             # Demo devices and the screenshot tour
 ```
 
@@ -232,10 +235,11 @@ gearlite/
 
 GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, Wootility and the VGN / ATK web hubs:
 
-- **Devices first.** The sidebar lists your devices with a status dot and battery (a bolt while charging); each page starts with a compact header — icon, name, status (link and receiver type, battery, current DPI and polling rate), reload and device info.
-- **An instrument, not a web page.** Graphite surfaces separated by hairlines instead of boxes in boxes; Bahnschrift (Windows' DIN face) for names, numbers and section labels; every icon is drawn as vectors, no emoji; blue only marks what is on, selected or the main action.
-- **Visual primary controls.** DPI levels are cards lit in their LED color, buttons are picked on a picture of the mouse and their functions are tiles, the battery is a ten-cell gauge, keys are drawn as keycaps, light color is chosen on hue and saturation ramps, Hall Effect travel is a millimetre ruler.
-- **Settings read like Windows 11.** Name and a short explanation on the left, the control on the right, level with the name — nothing hidden behind hover.
+- **The mouse is the page.** It stands large at the left of every mouse page with its name, connection, DPI, polling rate and battery, and it is also a control: click a button on it to set that button. A narrow rail switches between devices and shows the battery as a ring (with a bolt while charging).
+- **An instrument, not a web page.** Graphite surfaces separated by hairlines instead of boxes in boxes; Bahnschrift (Windows' DIN face) for names, numbers and section labels; every icon is drawn as vectors, no emoji; white marks what is on, selected or the main action.
+- **The only colour is the device's own light.** The stage behind the mouse glows in the colour of the DPI level in use, and the keyboard picture in the colour, brightness and mode it is set to. Transitions are short, stop completely when nothing changes, and are off when Windows' animation effects are off.
+- **Visual primary controls.** DPI levels are tags on a logarithmic ruler, buttons are picked on a picture of the mouse and their functions are tiles, the battery is a twenty-cell gauge, keys are drawn as keycaps, light color is chosen on hue and saturation ramps, Hall Effect travel is a millimetre ruler.
+- **Settings read like Windows 11.** Name and a short explanation on the left, the control at the right edge, level with the name — nothing hidden behind hover.
 - **Say when things are saved.** Mouse and keymap changes are written immediately; keyboard macros and lighting have an explicit *Save*; Hall Effect settings have *Apply* because they can’t be read back. Every write is confirmed in the status bar, failures are explained in plain words with the raw error under “details”.
 - **Never block the window.** Device scanning runs on a worker thread; the tray process does the background polling when the window is closed.
 
@@ -270,7 +274,7 @@ GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, W
 ## Development
 
 ```powershell
-cargo +stable-x86_64-pc-windows-gnu test --bin GearLite        # battery estimator tests
+cargo +stable-x86_64-pc-windows-gnu test --bin GearLite        # all tests
 cargo +stable-x86_64-pc-windows-gnu build                       # debug build
 .\target\x86_64-pc-windows-gnullvm\debug\GearLite.exe --tour shots --lang en   # regenerate screenshots
 python scripts\gen_logo.py                                      # regenerate the logo and icons (no extra packages)
@@ -280,7 +284,7 @@ All user-facing text is written next to its translation as `tr("English", "Tiế
 
 ## Tiếng Việt
 
-GearLite là **dự án cá nhân** nhỏ gọn (một file 3,7 MB) mình tự viết để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect) dùng hằng ngày — chia sẻ lại cho ai thấy hữu ích. Tải sẵn file `.exe` tại mục [Releases](https://github.com/Meanliss/gearlite/releases/latest). Giao diện có tiếng Việt đầy đủ — đổi ở góc dưới thanh bên hoặc trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
+GearLite là **dự án cá nhân** nhỏ gọn (một file 3,7 MB) mình tự viết để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect) dùng hằng ngày — chia sẻ lại cho ai thấy hữu ích. Tải sẵn file `.exe` tại mục [Releases](https://github.com/Meanliss/gearlite/releases/latest). Giao diện có tiếng Việt đầy đủ — đổi trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
 
 ## Disclaimer
 

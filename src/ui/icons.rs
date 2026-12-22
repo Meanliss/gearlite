@@ -14,6 +14,7 @@ pub enum Icon {
     Refresh,
     Info,
     Plus,
+    Minus,
     Close,
     Check,
     Bolt,
@@ -24,7 +25,7 @@ pub enum Icon {
 }
 
 /// Points of a circular arc, angles in degrees (0 = right, 90 = down).
-fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
+pub fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
     let n = (((a1 - a0).abs() / 8.0).ceil() as usize).max(4);
     (0..=n)
         .map(|i| {
@@ -115,6 +116,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             dot(12.0, 7.9, 1.25);
             line(&[(12.0, 11.0), (12.0, 16.6)]);
         }
+        Icon::Minus => line(&[(5.0, 12.0), (19.0, 12.0)]),
         Icon::Plus => {
             line(&[(12.0, 5.0), (12.0, 19.0)]);
             line(&[(5.0, 12.0), (19.0, 12.0)]);

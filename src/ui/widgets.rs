@@ -1,15 +1,16 @@
 //! Shared look & feel.
 //!
 //! Design rules for every page:
-//! - Graphite surfaces separated by hairlines, not boxes inside boxes. One accent (blue)
-//!   means "on / selected / primary"; green = OK, amber = needs attention, red = error or
-//!   destructive. Everything else is neutral.
+//! - The interface itself is graphite and white. The one colour on the page is the light of
+//!   the DPI level in use, the same light the mouse shows (see `stage`). White means "on /
+//!   selected / primary"; green = OK, amber = needs attention, red = error or destructive.
 //! - Two typefaces: Segoe UI for reading, Bahnschrift (the DIN face that ships with
-//!   Windows) for names, numbers and small overline labels, so values read like the
-//!   markings on an instrument.
+//!   Windows) for names and numbers, so values read like the markings on an instrument.
 //! - Every setting is a row: its name with a short explanation under it on the left
-//!   (always visible, like Windows 11 Settings), the control on the right, level with the
-//!   name.
+//!   (always visible, like Windows 11 Settings), the control at the right edge, level with
+//!   the name.
+//! - Things move only when something changed, and not at all when Windows' animation
+//!   effects are off (see `motion`).
 //! - Icons are drawn (see `icons`), never emoji.
 //! - Every action that touches a device reports back in the notice bar at the bottom.
 //! - Destructive actions always go through a confirmation dialog.
@@ -37,30 +38,33 @@ pub mod pal {
     }
 
     /// Page background.
-    pub const BG: Color32 = rgb(17, 18, 21);
+    pub const BG: Color32 = rgb(20, 21, 24);
     /// Navigation rail and status bar.
-    pub const SIDEBAR: Color32 = rgb(12, 13, 15);
+    pub const SIDEBAR: Color32 = rgb(13, 14, 16);
     /// Grouped settings, dialogs, popups.
-    pub const CARD: Color32 = rgb(25, 26, 30);
+    pub const CARD: Color32 = rgb(29, 30, 35);
     /// Recessed areas: segmented-control track, keyboard plate, text fields.
-    pub const WELL: Color32 = rgb(13, 14, 16);
+    pub const WELL: Color32 = rgb(15, 16, 18);
     /// Buttons and other controls at rest.
-    pub const CONTROL: Color32 = rgb(35, 37, 42);
-    pub const HOVER: Color32 = rgb(43, 45, 51);
+    pub const CONTROL: Color32 = rgb(42, 44, 50);
+    pub const HOVER: Color32 = rgb(52, 54, 62);
     /// Selected row in a list.
-    pub const SELECTED: Color32 = rgb(35, 38, 45);
+    pub const SELECTED: Color32 = rgb(40, 42, 48);
     /// The raised part of a control: selected segment.
-    pub const RAISED: Color32 = rgb(55, 58, 66);
+    pub const RAISED: Color32 = rgb(66, 69, 78);
     /// Outlines of controls.
-    pub const BORDER: Color32 = rgb(50, 52, 59);
+    pub const BORDER: Color32 = rgb(62, 64, 72);
     /// Hairlines between rows.
-    pub const LINE: Color32 = rgb(36, 38, 43);
-    pub const TEXT: Color32 = rgb(236, 237, 240);
-    pub const MUTED: Color32 = rgb(150, 153, 161);
-    pub const FAINT: Color32 = rgb(102, 105, 113);
-    pub const ACCENT: Color32 = rgb(82, 148, 255);
-    /// Accent-tinted fill for selected things.
-    pub const ACCENT_DIM: Color32 = rgb(28, 44, 74);
+    pub const LINE: Color32 = rgb(41, 43, 49);
+    pub const TEXT: Color32 = rgb(240, 241, 243);
+    pub const MUTED: Color32 = rgb(162, 165, 173);
+    pub const FAINT: Color32 = rgb(114, 117, 125);
+    /// On, selected, primary: white. Colour is left to the mouse's own light.
+    pub const ACCENT: Color32 = rgb(240, 241, 243);
+    /// Text and marks on top of `ACCENT`.
+    pub const ON_ACCENT: Color32 = rgb(20, 21, 24);
+    /// Quiet fill for selected things.
+    pub const ACCENT_DIM: Color32 = rgb(58, 61, 69);
     pub const OK: Color32 = rgb(64, 204, 140);
     pub const WARN: Color32 = rgb(240, 182, 72);
     pub const DANGER: Color32 = rgb(240, 104, 104);
@@ -154,7 +158,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.faint_bg_color = pal::CARD;
         v.code_bg_color = pal::WELL;
         v.hyperlink_color = pal::ACCENT;
-        v.selection.bg_fill = Color32::from_rgb(44, 92, 178);
+        v.selection.bg_fill = Color32::from_rgb(86, 90, 102);
         v.selection.stroke = Stroke::new(1.0_f32, pal::ACCENT);
         v.slider_trailing_fill = true;
 
@@ -181,6 +185,7 @@ pub fn apply_theme(ctx: &egui::Context) {
             s.corner_radius = CornerRadius::same(7);
         }
         style.visuals = v;
+        style.animation_time = if crate::platform::animations_enabled() { 0.14 } else { 0.0 };
     });
 }
 
@@ -197,13 +202,28 @@ pub fn display(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).family(display_family()).size(size).color(pal::TEXT)
 }
 
-/// Small spaced capitals that name a group of settings.
-pub fn overline(text: &str) -> RichText {
-    RichText::new(text.to_uppercase())
-        .family(display_family())
-        .size(12.5)
-        .color(pal::MUTED)
-        .extra_letter_spacing(1.1)
+/// Name of a group of settings.
+pub fn heading(text: &str) -> RichText {
+    strong(text, 15.5)
+}
+
+/// `secs`, or no time at all when Windows' animation effects are turned off.
+pub fn motion(ctx: &egui::Context, secs: f32) -> f32 {
+    if ctx.style().animation_time > 0.0 { secs } else { 0.0 }
+}
+
+/// Text centred by its visible shape. The numerals of the display face sit high in their
+/// line, which shows inside small round or boxed marks.
+pub fn ink_text(p: &egui::Painter, center: egui::Pos2, text: &str, font: FontId, color: Color32) {
+    let g = p.layout_no_wrap(text.to_owned(), font, color);
+    let at = center - g.mesh_bounds.center().to_vec2();
+    p.galley(at, g, color);
+}
+
+/// Black or white, whichever reads better on `fill`.
+pub fn ink_on(fill: Color32) -> Color32 {
+    let light = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
+    if light > 128.0 { pal::ON_ACCENT } else { Color32::WHITE }
 }
 
 pub fn muted(text: impl Into<String>) -> RichText {
@@ -318,7 +338,7 @@ pub fn tab_bar_with<T: PartialEq + Copy>(
     let row = ui
         .horizontal(|ui| {
             ui.set_min_height(34.0);
-            ui.spacing_mut().item_spacing.x = 22.0;
+            ui.spacing_mut().item_spacing.x = if ui.available_width() < 560.0 { 15.0 } else { 22.0 };
             for (tab, label) in tabs {
                 let selected = *current == *tab;
                 let font = if selected {
@@ -327,7 +347,10 @@ pub fn tab_bar_with<T: PartialEq + Copy>(
                     FontId::new(14.5, FontFamily::Proportional)
                 };
                 let g = ui.fonts(|f| f.layout_no_wrap((*label).to_owned(), font, pal::TEXT));
-                let (rect, r) = ui.allocate_exact_size(vec2(g.size().x, 34.0), Sense::click());
+                // As wide as the bold label, so the others stay put when this one is picked.
+                let bold = FontId::new(14.5, strong_family());
+                let tab_w = ui.fonts(|f| f.layout_no_wrap((*label).to_owned(), bold, pal::TEXT).size().x);
+                let (rect, r) = ui.allocate_exact_size(vec2(tab_w, 34.0), Sense::click());
                 let color = if selected {
                     pal::TEXT
                 } else if r.hovered() || r.has_focus() {
@@ -367,7 +390,7 @@ pub fn tab_bar_with<T: PartialEq + Copy>(
     ui.add_space(20.0);
 }
 
-/// A titled group: overline label (with an optional "i" explanation) over a card.
+/// A titled group: its name (with an optional "i" explanation) over a card.
 pub fn section<R>(ui: &mut Ui, title: &str, info: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
     section_head(ui, title, info);
     let r = card(ui, add);
@@ -375,24 +398,60 @@ pub fn section<R>(ui: &mut Ui, title: &str, info: Option<&str>, add: impl FnOnce
     r
 }
 
-/// Just the overline label of a section.
+/// Just the name of a section.
 pub fn section_head(ui: &mut Ui, title: &str, info: Option<&str>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(overline(title));
+        ui.label(heading(title));
         if let Some(i) = info {
             info_icon(ui, i);
         }
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
+}
+
+/// Scrolling page body. Content fades out at an edge that has more behind it, so nothing
+/// looks cut off.
+pub fn page_scroll<R>(ui: &mut Ui, id: impl std::hash::Hash, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let out = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, add);
+    fade_edges(ui, &out, pal::BG);
+    out.inner
+}
+
+/// Fade the top and bottom of a scroll area into `ground` where there is more to see.
+fn fade_edges<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, ground: Color32) {
+    const FADE: f32 = 34.0;
+    /// A scroll area draws this far outside its view.
+    const BLEED: f32 = 5.0;
+    let view = out.inner_rect;
+    let hidden_below = out.content_size.y - view.height() - out.state.offset.y;
+    let fade = |edge: f32, inner: f32, amount: f32| {
+        let k = (amount / 10.0).clamp(0.0, 1.0);
+        if k > 0.0 {
+            let (solid, clear) = (ground.gamma_multiply(k), Color32::TRANSPARENT);
+            let mut m = egui::Mesh::default();
+            let outside = edge + BLEED * (edge - inner).signum();
+            for (y, c) in [(outside, solid), (edge, solid), (inner, clear)] {
+                m.colored_vertex(pos2(view.left() - BLEED, y), c);
+                m.colored_vertex(pos2(view.right() + BLEED, y), c);
+            }
+            for i in [0, 2] {
+                m.add_triangle(i, i + 1, i + 2);
+                m.add_triangle(i + 1, i + 2, i + 3);
+            }
+            ui.painter().add(m);
+        }
+    };
+    fade(view.top(), view.top() + FADE, out.state.offset.y);
+    fade(view.bottom(), view.bottom() - FADE, hidden_below);
 }
 
 /// Plain rounded surface.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(pal::CARD)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(18, 12))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(18, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -400,38 +459,58 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// Width limits of the name column in setting rows, so controls line up down the page.
-const LABEL_MIN_W: f32 = 170.0;
-const LABEL_MAX_W: f32 = 300.0;
+/// Widest the explanation of a setting gets; longer lines are tiring to read.
+const LABEL_MAX_W: f32 = 430.0;
 /// Height of one line of controls (buttons, switches, sliders). The name of a setting is
 /// centred on it, so name and control sit level however long the explanation under it is.
 pub const CONTROL_H: f32 = 30.0;
+/// Room around the text of an input field, so it is as tall as the buttons beside it.
+pub const FIELD_PAD: Margin = Margin { left: 9, right: 9, top: 5, bottom: 5 };
 
 /// One setting: its name, with the explanation (if any) in small gray text under it, and
-/// the control to the right, level with the name. Rows in the same card are separated with
-/// `row_gap`.
+/// the control at the right edge, level with the name. Rows in the same card are separated
+/// with `row_gap`.
 pub fn setting_row(ui: &mut Ui, title: &str, info: Option<&str>, control: impl FnOnce(&mut Ui)) {
     let full = ui.available_width();
-    let label_w = (full * 0.40).clamp(LABEL_MIN_W, LABEL_MAX_W).min(full * 0.5);
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(vec2(label_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(label_w);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let title_h = ui.text_style_height(&egui::TextStyle::Body);
-            ui.add_space(((CONTROL_H - title_h) * 0.5).max(0.0));
-            ui.label(RichText::new(title).color(pal::TEXT));
-            if let Some(i) = info {
-                ui.label(RichText::new(i).size(12.5).color(pal::MUTED));
-            }
-        });
-        ui.add_space(16.0);
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, CONTROL_H), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_height(CONTROL_H);
-            ui.spacing_mut().slider_width = (w - 110.0).clamp(110.0, 260.0);
-            control(ui);
-        });
-    });
+    let left = ui.cursor().left();
+    // A control only knows its width once it is laid out, so each row remembers it; when the
+    // width is new, the frame is laid out twice before it is shown. The control always gets
+    // the same room to lay itself out in, so it never wraps because of what it was before.
+    let id = ui.id().with(("setting_row", title, full.round() as i32));
+    let known = ui.data(|d| d.get_temp::<f32>(id));
+    let most = (full - 130.0).max(full * 0.5);
+    let control_w = known.unwrap_or(most).min(most);
+    let used = ui
+        .horizontal_top(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let label_w = (full - control_w - 24.0).clamp(100.0, LABEL_MAX_W);
+            ui.allocate_ui_with_layout(vec2(label_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(label_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let title_h = ui.text_style_height(&egui::TextStyle::Body);
+                ui.add_space(((CONTROL_H - title_h) * 0.5).max(0.0));
+                ui.label(RichText::new(title).color(pal::TEXT));
+                if let Some(i) = info {
+                    ui.label(RichText::new(i).size(12.5).color(pal::MUTED));
+                }
+            });
+            ui.add_space((left + full - control_w - ui.cursor().left()).max(0.0));
+            ui.allocate_ui_with_layout(vec2(most, CONTROL_H), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(CONTROL_H);
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().slider_width = (full * 0.30).clamp(110.0, 220.0);
+                control(ui);
+            })
+            .response
+            .rect
+            .width()
+        })
+        .inner;
+    if known.is_none_or(|w| (w - used).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, used));
+        ui.ctx().request_discard("setting row measured");
+    }
 }
 
 /// Hairline between two rows of a card.
@@ -447,8 +526,6 @@ pub fn row_gap(ui: &mut Ui) {
 pub enum ChipMark {
     /// Colored dot (connection, state).
     Dot,
-    /// Small battery filled to `level` %.
-    Battery(u8),
     /// A drawn icon in the item's color.
     Icon(Icon),
     /// Nothing: neutral information.
@@ -466,10 +543,6 @@ pub struct Chip {
 impl Chip {
     pub fn dot(color: Color32, text: impl Into<String>) -> Self {
         Self { color, text: text.into(), mark: ChipMark::Dot }
-    }
-
-    pub fn battery(color: Color32, text: impl Into<String>, level: u8) -> Self {
-        Self { color, text: text.into(), mark: ChipMark::Battery(level) }
     }
 
     pub fn icon(icon: Icon, color: Color32, text: impl Into<String>) -> Self {
@@ -496,10 +569,6 @@ pub fn chip(ui: &mut Ui, c: &Chip) {
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 3.5, c.color);
             }
-            ChipMark::Battery(level) => {
-                let (r, _) = ui.allocate_exact_size(vec2(20.0, 14.0), Sense::hover());
-                battery_glyph(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 10.0)), level, c.color);
-            }
             ChipMark::Icon(i) => {
                 icon(ui, i, 16.0, c.color);
             }
@@ -524,33 +593,17 @@ pub fn battery_glyph(p: &egui::Painter, rect: Rect, level: u8, color: Color32) {
 
 /// Page header for a device: drawn icon on a tile, name, status items, actions on the right.
 pub fn device_header(ui: &mut Ui, icon: Icon, title: &str, chips: &[Chip], right: impl FnOnce(&mut Ui)) {
-    let art = |ui: &mut Ui| {
+    ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
-            p.rect(rect, CornerRadius::same(14), pal::CARD, Stroke::new(1.0_f32, pal::LINE), StrokeKind::Inside);
+            p.rect_filled(rect, CornerRadius::same(16), pal::CARD);
             icons::paint(p, Rect::from_center_size(rect.center(), vec2(30.0, 30.0)), icon, pal::TEXT);
         }
-    };
-    device_header_with(ui, art, title, chips, right);
-}
-
-/// The same header with a picture (`art`) in place of the icon.
-pub fn device_header_with(
-    ui: &mut Ui,
-    art: impl FnOnce(&mut Ui),
-    title: &str,
-    chips: &[Chip],
-    right: impl FnOnce(&mut Ui),
-) {
-    ui.horizontal(|ui| {
-        let top = ui.cursor().top();
-        art(ui);
-        let spare = (ui.min_rect().bottom() - top - 56.0).max(0.0);
         ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(2.0 + spare * 0.5);
+            ui.add_space(2.0);
             ui.label(display(title, 25.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(18.0, 4.0);
@@ -595,13 +648,14 @@ pub fn dialog(
 ) -> bool {
     let mut close = false;
     let width = width.min((ctx.screen_rect().width() - 64.0).max(300.0));
-    let body_h = (ctx.screen_rect().height() - 230.0).max(160.0);
+    let body_h = (ctx.screen_rect().height() - 180.0).max(160.0);
     let r = egui::Modal::new(egui::Id::new(id))
         .frame(dialog_frame(ctx))
         .backdrop_color(Color32::from_black_alpha(160))
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
                 ui.label(display(title, 19.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, tr("Close", "Đóng")).clicked() {
@@ -612,11 +666,12 @@ pub fn dialog(
             ui.add_space(8.0);
             // min_scrolled_height: egui sizes a modal from its first frame; without this a tall
             // body would stay squeezed at that first size.
-            egui::ScrollArea::vertical()
+            let body = egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .min_scrolled_height(body_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| add(ui, DialogPart::Body));
+            fade_edges(ui, &body, pal::CARD);
             add(ui, DialogPart::Footer);
         });
     if r.is_top_modal && !r.any_popup_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -646,13 +701,8 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, intro: &str, steps: &[&
             for (i, step) in steps.iter().enumerate() {
                 ui.horizontal_top(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
-                    ui.painter().text(
-                        r.left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{:02}", i + 1),
-                        FontId::new(13.0, display_family()),
-                        pal::ACCENT,
-                    );
+                    let font = FontId::new(14.0, display_family());
+                    ink_text(ui.painter(), r.left_center() + vec2(5.0, 0.5), &(i + 1).to_string(), font, pal::MUTED);
                     ui.label(RichText::new(*step).color(pal::TEXT));
                 });
             }
@@ -724,7 +774,7 @@ pub fn dot(ui: &mut Ui, color: Color32) {
 }
 
 pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).family(strong_family()).color(Color32::WHITE))
+    egui::Button::new(RichText::new(text).family(strong_family()).color(pal::ON_ACCENT))
         .fill(pal::ACCENT)
         .stroke(Stroke::NONE)
         .min_size(vec2(0.0, 34.0))
@@ -811,6 +861,16 @@ pub fn segmented<T: PartialEq + Copy, S: AsRef<str>>(
     current: Option<T>,
     options: &[(T, S)],
 ) -> Option<T> {
+    segmented_wide(ui, current, options, 0.0)
+}
+
+/// The same, stretched to at least `width` with equal room added to every option.
+pub fn segmented_wide<T: PartialEq + Copy, S: AsRef<str>>(
+    ui: &mut Ui,
+    current: Option<T>,
+    options: &[(T, S)],
+    width: f32,
+) -> Option<T> {
     let mut picked = None;
     let compact = !options.is_empty() && options.iter().all(|(_, l)| l.as_ref().chars().count() <= 2);
     let min_w = if compact { 34.0 } else { 0.0 };
@@ -820,8 +880,13 @@ pub fn segmented<T: PartialEq + Copy, S: AsRef<str>>(
         .iter()
         .map(|(_, l)| ui.fonts(|f| f.layout_no_wrap(l.as_ref().to_owned(), font.clone(), pal::TEXT)))
         .collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + pad_x * 2.0).max(min_w)).collect();
+    let mut widths: Vec<f32> = galleys.iter().map(|g| (g.size().x + pad_x * 2.0).max(min_w)).collect();
     let inset = 3.0;
+    let spare = width - inset * 2.0 - widths.iter().sum::<f32>();
+    if spare > 0.0 {
+        let each = spare / widths.len().max(1) as f32;
+        widths.iter_mut().for_each(|w| *w += each);
+    }
     let total: f32 = widths.iter().sum::<f32>() + inset * 2.0;
 
     if total > ui.available_width() + 0.5 {
@@ -878,6 +943,26 @@ pub fn segmented<T: PartialEq + Copy, S: AsRef<str>>(
     picked
 }
 
+/// A small whole number with − and + around it. Returns the new number when one is pressed.
+pub fn stepper(ui: &mut Ui, value: usize, range: RangeInclusive<usize>) -> Option<usize> {
+    let mut picked = None;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.add_enabled_ui(value > *range.start(), |ui| {
+        if icon_button_sized(ui, Icon::Minus, tr("One fewer", "Bớt một"), CONTROL_H).clicked() {
+            picked = Some(value - 1);
+        }
+    });
+    let (rect, _) = ui.allocate_exact_size(vec2(34.0, CONTROL_H), Sense::hover());
+    let font = FontId::new(17.0, display_family());
+    ink_text(ui.painter(), rect.center(), &value.to_string(), font, pal::TEXT);
+    ui.add_enabled_ui(value < *range.end(), |ui| {
+        if icon_button_sized(ui, Icon::Plus, tr("One more", "Thêm một"), CONTROL_H).clicked() {
+            picked = Some(value + 1);
+        }
+    });
+    picked
+}
+
 /// Regular button with a drawn icon before its text.
 pub fn icon_text_button(ui: &mut Ui, icon: Icon, text: &str) -> Response {
     let r = ui.add(egui::Button::new(format!("      {text}")).min_size(vec2(0.0, 32.0)));
@@ -931,7 +1016,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let state = *on;
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, ""));
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(response.id, state, 0.12);
+        let t = ui.ctx().animate_bool_with_time(response.id, state, motion(ui.ctx(), 0.14));
         let radius = rect.height() / 2.0;
         let off_fill = if response.hovered() { pal::HOVER } else { pal::CONTROL };
         let fill = lerp_color(off_fill, pal::ACCENT, t);
@@ -941,7 +1026,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
             ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(14), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Outside);
         }
         let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        let knob = lerp_color(Color32::from_rgb(150, 153, 161), Color32::WHITE, t);
+        let knob = lerp_color(pal::MUTED, pal::ON_ACCENT, t);
         ui.painter().circle_filled(pos2(x, rect.center().y + 0.5), radius - 4.0, Color32::from_black_alpha(60));
         ui.painter().circle_filled(pos2(x, rect.center().y), radius - 4.0, knob);
     }
@@ -1067,7 +1152,7 @@ pub fn slider<N: Numeric>(ui: &mut Ui, value: &mut N, range: RangeInclusive<N>, 
             p.add(mesh);
         } else {
             let track = Rect::from_min_max(pos2(rect.left() + 2.0, cy - 2.0), pos2(rect.right() - 2.0, cy + 2.0));
-            p.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(46, 48, 55));
+            p.rect_filled(track, CornerRadius::same(2), pal::BORDER);
             p.rect_filled(Rect::from_min_max(track.min, pos2(kx, track.max.y)), CornerRadius::same(2), pal::ACCENT);
         }
         let hot = rail.hovered() || rail.dragged() || rail.has_focus();
@@ -1117,121 +1202,102 @@ pub fn commit_now(r: &Response) -> bool {
     r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus())
 }
 
-/// Two-line clickable row used for the sidebar and for lists like the mouse buttons.
-pub struct ListItem<'a> {
-    pub icon: Option<Icon>,
-    /// Numbered badge in place of the icon (matches the numbers on a device drawing).
-    pub number: Option<u8>,
-    pub title: &'a str,
-    pub subtitle: Option<&'a str>,
+/// One place to go in the rail at the left edge of the window.
+pub struct RailItem<'a> {
+    pub icon: Icon,
+    pub label: &'a str,
+    /// Connection state, shown as a small dot (not when there is a battery ring).
     pub dot: Option<Color32>,
-    pub badge: Option<&'a str>,
-    pub badge_color: Option<Color32>,
-    /// Battery shown on the right: level, charging, color.
+    /// Battery drawn as a ring around the icon: level, charging, colour.
     pub battery: Option<(u8, bool, Color32)>,
     pub selected: bool,
+    /// Nothing connected here: drawn faint.
+    pub idle: bool,
 }
 
-impl<'a> ListItem<'a> {
-    pub fn new(title: &'a str) -> Self {
-        Self {
-            icon: None,
-            number: None,
-            title,
-            subtitle: None,
-            dot: None,
-            badge: None,
-            badge_color: None,
-            battery: None,
-            selected: false,
-        }
-    }
-}
-
-pub fn list_item(ui: &mut Ui, it: ListItem<'_>) -> Response {
-    let h = if it.subtitle.is_some() { 52.0 } else { 38.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+pub fn rail_item(ui: &mut Ui, it: RailItem<'_>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+    let selected = it.selected;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, it.label));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if it.selected {
             pal::SELECTED
         } else if resp.hovered() {
-            Color32::from_rgb(27, 29, 34)
+            pal::CARD
         } else {
-            Color32::TRANSPARENT
+            pal::SIDEBAR
         };
-        p.rect_filled(rect, CornerRadius::same(9), bg);
+        p.rect_filled(rect, CornerRadius::same(14), bg);
         if resp.has_focus() {
-            p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
+            p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
+        }
+        let color = if it.selected {
+            pal::TEXT
+        } else if it.idle {
+            pal::FAINT
+        } else {
+            pal::MUTED
+        };
+        let c = pos2(rect.center().x, rect.top() + 28.0);
+        let glyph = if it.battery.is_some() { 21.0 } else { 27.0 };
+        icons::paint(p, Rect::from_center_size(c, vec2(glyph, glyph)), it.icon, color);
+        if let Some((level, charging, ring)) = it.battery {
+            let r = 19.0;
+            p.circle_stroke(c, r, Stroke::new(2.5_f32, if it.selected { pal::RAISED } else { pal::CONTROL }));
+            let sweep = 360.0 * level.min(100) as f32 / 100.0;
+            if sweep > 0.0 {
+                let pts = icons::arc(c, r, -90.0, -90.0 + sweep);
+                p.add(egui::Shape::line(pts, Stroke::new(2.5_f32, ring)));
+            }
+            if charging {
+                let at = c + vec2(14.5, 13.0);
+                p.circle_filled(at, 8.0, bg);
+                icons::paint(p, Rect::from_center_size(at, vec2(13.0, 13.0)), Icon::Bolt, ring);
+            }
+        } else if let Some(dot) = it.dot {
+            let at = c + vec2(14.0, 10.0);
+            p.circle_filled(at, 6.0, bg);
+            p.circle_filled(at, 3.5, dot);
+        }
+        let g = one_line(ui, it.label, FontId::proportional(12.0), color, rect.width() - 6.0);
+        p.galley(pos2(rect.center().x - g.size().x * 0.5, rect.bottom() - 7.0 - g.size().y), g, color);
+    }
+    resp
+}
+
+/// Two-line clickable row with a number, for lists that match the numbers on a picture.
+pub struct ListItem<'a> {
+    pub number: u8,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub selected: bool,
+}
+
+pub fn list_item(ui: &mut Ui, it: ListItem<'_>) -> Response {
+    const H: f32 = 52.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
+    let selected = it.selected;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, it.title));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if it.selected || resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(10), if it.selected { pal::SELECTED } else { pal::CARD });
+        }
+        if resp.has_focus() {
+            p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.5_f32, pal::ACCENT), StrokeKind::Inside);
         }
         if it.selected {
-            let bar = Rect::from_min_size(rect.min + vec2(0.0, 12.0), vec2(3.0, h - 24.0));
+            let bar = Rect::from_min_size(rect.min + vec2(0.0, 12.0), vec2(3.0, H - 24.0));
             p.rect_filled(bar, CornerRadius::same(2), pal::ACCENT);
         }
-
-        let mut x = rect.left() + 14.0;
-        let title_color = if it.selected { Color32::WHITE } else { pal::TEXT };
-        let mut right = rect.right() - 12.0;
-        let battery_w = if it.battery.is_some() { 58.0 } else { 0.0 };
-        right -= battery_w;
-        let badge_g = it.badge.map(|b| {
-            let color = it.badge_color.unwrap_or(pal::MUTED);
-            let g = one_line(ui, b, FontId::proportional(12.5), color, 90.0);
-            right -= g.size().x + 8.0;
-            (g, color)
-        });
-        let lead = if it.icon.is_some() || it.number.is_some() {
-            34.0
-        } else if it.dot.is_some() {
-            16.0
-        } else {
-            0.0
-        };
-        let title_g = one_line(ui, it.title, FontId::new(14.0, strong_family()), title_color, right - (x + lead));
-        let title_top = if it.subtitle.is_some() {
-            rect.top() + 8.0
-        } else {
-            rect.center().y - title_g.size().y * 0.5
-        };
-        if let Some(n) = it.number {
-            number_badge(p, pos2(x + 11.0, rect.center().y), n, it.selected, resp.hovered());
-            x += lead;
-        } else if let Some(i) = it.icon {
-            let center = pos2(x + 11.0, rect.center().y);
-            let color = if it.selected { pal::TEXT } else { pal::MUTED };
-            icons::paint(p, Rect::from_center_size(center, vec2(22.0, 22.0)), i, color);
-            if let Some(c) = it.dot {
-                let at = center + vec2(9.0, 8.0);
-                let ring = if it.selected { pal::SELECTED } else if resp.hovered() { Color32::from_rgb(27, 29, 34) } else { pal::SIDEBAR };
-                p.circle_filled(at, 5.0, ring);
-                p.circle_filled(at, 3.2, c);
-            }
-            x += lead;
-        } else if let Some(c) = it.dot {
-            p.circle_filled(pos2(x + 4.0, title_top + title_g.size().y * 0.5), 4.0, c);
-            x += lead;
-        }
-        if let Some((level, charging, color)) = it.battery {
-            let cy = title_top + title_g.size().y * 0.5;
-            let text = format!("{level}%");
-            let g = ui.fonts(|f| f.layout_no_wrap(text, FontId::new(13.5, display_family()), pal::TEXT));
-            let tx = rect.right() - 12.0 - g.size().x;
-            p.galley(pos2(tx, cy - g.size().y * 0.5), g, pal::TEXT);
-            let glyph = Rect::from_min_size(pos2(tx - 26.0, cy - 5.0), vec2(20.0, 10.0));
-            battery_glyph(p, glyph, level, color);
-            if charging {
-                icons::paint(p, Rect::from_center_size(glyph.center() - vec2(1.0, 0.0), vec2(11.0, 11.0)), Icon::Bolt, Color32::WHITE);
-            }
-        }
-        if let Some((g, color)) = badge_g {
-            let bx = rect.right() - 12.0 - battery_w - g.size().x;
-            p.galley(pos2(bx, title_top + 2.0), g, color);
-        }
-        p.galley(pos2(x, title_top), title_g, title_color);
-        if let Some(sub) = it.subtitle {
-            let g = one_line(ui, sub, FontId::proportional(12.5), pal::MUTED, rect.right() - 12.0 - x);
-            p.galley(pos2(x, title_top + 21.0), g, pal::MUTED);
-        }
+        number_badge(p, pos2(rect.left() + 25.0, rect.center().y), it.number, it.selected, resp.hovered());
+        let x = rect.left() + 48.0;
+        let room = rect.right() - 12.0 - x;
+        let title = one_line(ui, it.title, FontId::new(14.0, strong_family()), pal::TEXT, room);
+        p.galley(pos2(x, rect.top() + 8.0), title, pal::TEXT);
+        let sub = one_line(ui, it.subtitle, FontId::proportional(12.5), pal::MUTED, room);
+        p.galley(pos2(x, rect.top() + 29.0), sub, pal::MUTED);
     }
     resp
 }
@@ -1239,14 +1305,14 @@ pub fn list_item(ui: &mut Ui, it: ListItem<'_>) -> Response {
 /// Round numbered marker used on device drawings and in the matching list.
 pub fn number_badge(p: &egui::Painter, center: egui::Pos2, n: u8, selected: bool, hovered: bool) {
     let (fill, stroke, text) = if selected {
-        (pal::ACCENT, Stroke::NONE, Color32::WHITE)
+        (pal::ACCENT, Stroke::NONE, pal::ON_ACCENT)
     } else if hovered {
         (pal::RAISED, Stroke::new(1.0_f32, Color32::from_rgb(110, 114, 124)), pal::TEXT)
     } else {
         (Color32::from_rgb(20, 21, 24), Stroke::new(1.0_f32, Color32::from_rgb(84, 88, 98)), pal::TEXT)
     };
     p.circle(center, 9.5, fill, stroke);
-    p.text(center + vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, n.to_string(), FontId::new(12.5, display_family()), text);
+    ink_text(p, center, &n.to_string(), FontId::new(12.5, display_family()), text);
 }
 
 /// The GearLite logo (the same pixels as the app icon), cached as a texture.
@@ -1254,7 +1320,16 @@ pub fn brand_logo(ui: &mut Ui, size: f32) -> Response {
     const RGBA: &[u8] = include_bytes!("../../assets/icon64.rgba");
     let id = egui::Id::new("gearlite_brand_logo");
     let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], RGBA);
+        // In grey: the only colour in the window is the mouse's own light.
+        let grey: Vec<u8> = RGBA
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let l = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+                let v = (40.0 + 215.0 * ((l - 0.45) / 0.55).clamp(0.0, 1.0)) as u8;
+                [v, v, v, p[3]]
+            })
+            .collect();
+        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &grey);
         let t = ui.ctx().load_texture("gearlite_logo", img, egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         t
@@ -1307,7 +1382,7 @@ pub fn confirm_dialog(
 }
 
 // ---------------------------------------------------------------------------------------
-// Feedback (the notice bar at the bottom of the window)
+// Feedback (the strip under the page)
 // ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1390,55 +1465,71 @@ impl Feedback {
 
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
-/// Bottom bar: the latest result (green/amber/red), or a muted hint for the current page.
+/// Strip under the page: the latest result as a small card (green/amber/red dot), or a
+/// muted hint for the current page.
 pub fn notice_bar(ui: &mut Ui, fb: &mut Feedback, idle_hint: &str) {
     if let Some(n) = &fb.notice {
         if matches!(n.kind, NoticeKind::Ok | NoticeKind::Info) && n.at.elapsed() >= NOTICE_TTL {
             fb.notice = None;
         }
     }
+    let Some(n) = &fb.notice else {
+        ui.horizontal(|ui| {
+            ui.set_min_height(NOTICE_H);
+            let g = one_line(ui, idle_hint, FontId::proportional(12.5), pal::FAINT, ui.available_width());
+            ui.label(g);
+        });
+        return;
+    };
+    // A new notice slides up a little as it appears, so it is noticed without a sound.
+    let time = motion(ui.ctx(), 0.18);
+    let t = if time > 0.0 { (n.at.elapsed().as_secs_f32() / time).min(1.0) } else { 1.0 };
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let color = match n.kind {
+        NoticeKind::Ok => pal::OK,
+        NoticeKind::Info => pal::ACCENT,
+        NoticeKind::Warn => pal::WARN,
+        NoticeKind::Error => pal::DANGER,
+    };
     let mut dismiss = false;
-    ui.horizontal(|ui| {
-        ui.set_min_height(24.0);
-        match &fb.notice {
-            Some(n) => {
-                let color = match n.kind {
-                    NoticeKind::Ok => pal::OK,
-                    NoticeKind::Info => pal::ACCENT,
-                    NoticeKind::Warn => pal::WARN,
-                    NoticeKind::Error => pal::DANGER,
-                };
-                let show_dismiss = matches!(n.kind, NoticeKind::Warn | NoticeKind::Error);
-                let reserve_right = (if show_dismiss { 68.0 } else { 0.0 })
-                    + (if n.detail.is_some() { 76.0 } else { 0.0 });
+    let sticky = matches!(n.kind, NoticeKind::Warn | NoticeKind::Error);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), NOTICE_H), Sense::hover());
+    let row = area.translate(vec2(0.0, (1.0 - ease) * 10.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+        ui.set_opacity(ease);
+        egui::Frame::new()
+            .fill(pal::CARD)
+            .stroke(Stroke::new(1.0_f32, if sticky { color.gamma_multiply(0.55) } else { pal::BORDER }))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.set_min_height(NOTICE_H - 8.0);
                 dot(ui, color);
-                let max_text_w = (ui.available_width() - reserve_right).max(80.0);
-                let g = one_line(ui, &n.text, FontId::proportional(13.5), pal::TEXT, max_text_w);
-                let truncated = g.elided;
+                let reserve = if sticky { 72.0 } else { 0.0 } + if n.detail.is_some() { 72.0 } else { 0.0 };
+                let max_w = (area.width() - 48.0 - reserve).max(80.0);
+                let g = one_line(ui, &n.text, FontId::proportional(13.5), pal::TEXT, max_w);
+                let cut = g.elided;
                 let resp = ui.label(g);
-                if truncated {
+                if cut {
                     resp.on_hover_text(&n.text);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if show_dismiss && ui.small_button(tr("Dismiss", "Đóng")).clicked() {
-                        dismiss = true;
-                    }
-                    if let Some(d) = &n.detail {
-                        ui.label(small_muted(tr("(details)", "(chi tiết)")).underline())
-                            .on_hover_text(d);
-                    }
-                });
-            }
-            None => {
-                let g = one_line(ui, idle_hint, FontId::proportional(12.5), pal::MUTED, ui.available_width());
-                ui.label(g);
-            }
-        }
+                if let Some(d) = &n.detail {
+                    ui.label(small_muted(tr("(details)", "(chi tiết)")).underline()).on_hover_text(d);
+                }
+                if sticky && ui.small_button(tr("Dismiss", "Đóng")).clicked() {
+                    dismiss = true;
+                }
+            });
     });
     if dismiss {
         fb.notice = None;
     }
 }
+
+const NOTICE_H: f32 = 34.0;
 
 /// Size of a color swatch button.
 pub const SWATCH: Vec2 = Vec2::new(24.0, 24.0);
