@@ -125,6 +125,19 @@ fn run_cli_probe() {
 
     let mut m = mouse::MouseDriver::new();
     match m.connect(&api) {
+        // Nothing below the ID line has been read from a sleeping mouse, so don't print defaults.
+        Ok(true) if !m.state.online => {
+            let s = &m.state;
+            println!(
+                "[MOUSE] {} [{}] (VID {:04X} PID {:04X} CID/MID {},{}) | asleep or switched off - move the mouse and try again",
+                s.product_name,
+                s.protocol.name(),
+                s.vid,
+                s.pid,
+                s.cid,
+                s.mid,
+            );
+        }
         Ok(true) => {
             let s = &m.state;
             println!(
@@ -153,7 +166,10 @@ fn run_cli_probe() {
                 if s.bhop.supported { format!("{}({}ms)", s.bhop.enabled, s.bhop.time_ms) } else { "n/a".into() },
             );
         }
-        Ok(false) => println!("[MOUSE] Not detected"),
+        Ok(false) => match mouse::MouseDriver::unsupported_present(&api) {
+            Some(name) => println!("[MOUSE] {name} is plugged in, but GearLite can't control it yet"),
+            None => println!("[MOUSE] Not detected"),
+        },
         Err(e) => println!("[MOUSE] Error: {e}"),
     }
 

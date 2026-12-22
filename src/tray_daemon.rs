@@ -172,9 +172,13 @@ unsafe fn try_add_tray(hwnd: HWND) {
         let mut borrow = cell.borrow_mut();
         let Some(st) = borrow.as_mut() else { return };
         st.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &st.nid) } != 0 {
-            st.tray_added = true;
-            unsafe { KillTimer(hwnd, TIMER_RETRY_ADD) };
+        st.tray_added = unsafe { Shell_NotifyIconW(NIM_ADD, &st.nid) } != 0;
+        unsafe {
+            if st.tray_added {
+                KillTimer(hwnd, TIMER_RETRY_ADD);
+            } else {
+                SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, None);
+            }
         }
     });
 }
@@ -239,10 +243,8 @@ unsafe extern "system" fn tray_wnd_proc(
     }
     let taskbar_created = MSG_TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created {
-        unsafe {
-            try_add_tray(hwnd);
-            SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, None);
-        }
+        // Explorer restarted and forgot every icon.
+        unsafe { try_add_tray(hwnd) };
         return 0;
     }
     if msg == WM_TIMER {

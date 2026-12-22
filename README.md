@@ -13,7 +13,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024%20edition-B7410E?logo=rust&logoColor=white">
   <img alt="GUI" src="https://img.shields.io/badge/GUI-egui%200.31-4C91FF">
-  <img alt="Size" src="https://img.shields.io/badge/exe-3.7%20MB-3FB950">
+  <img alt="Size" src="https://img.shields.io/badge/exe-3.8%20MB-3FB950">
   <img alt="Languages" src="https://img.shields.io/badge/UI-EN%20%7C%20VI-8957E5">
 </p>
 
@@ -30,7 +30,7 @@
 
 Vendor apps for gaming gear are often hundreds of megabytes, always running, and hard to read. GearLite does the same everyday jobs in a single small program:
 
-- **Light.** One 3.7 MB `.exe`, no installer required. Closing the window ends the GUI process completely; an optional tray icon keeps showing the mouse battery using about **2 MB** of memory.
+- **Light.** One 3.8 MB `.exe`, no installer required. Closing the window ends the GUI process completely; an optional tray icon keeps showing the mouse battery using about **2 MB** of memory.
 - **Easy to understand.** Every setting has a plain name with a one-line explanation right under it, and the control beside it. Changes are confirmed in a status bar at the bottom.
 - **Safe.** Nothing is pre-selected for remapping, keymap changes can be undone, and anything destructive (factory reset, removing your only left click, clearing EEPROM) asks first.
 - **Accurate battery.** The battery percentage is computed exactly like VGN VHUB does it (voltage curve + smoothing), so the number matches the official app and doesn't jump around.
@@ -44,15 +44,24 @@ Supports **Compx/JmServe**, **BitMouse/NearLink**, **Holtek**, **HeChi**, and **
 
 | | |
 |---|---|
-| **DPI** | Up to 8 levels shown as cards — click one to use it. Sensor-exact encoding for all 11 ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
+| **DPI** | Up to 8 levels shown as cards — click one to use it. Sensor-exact encoding for all ATK/VGN sensors (including **PAW3950Ultra** 10-DPI steps, **PAW3955Master** 1-DPI extended storage, **PAW3315/3395SE** LUTs), separate X / Y, DPI button toggle, DPI LED mode/brightness/speed. |
 | **Polling rate** | 125 Hz – 8000 Hz (limited automatically to what the current connection supports). |
-| **Buttons** | Click a button on a drawing of the mouse (or in the numbered list beside it) and pick its new job from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, keyboard / media shortcuts, profile and polling-rate switch, disable. |
+| **Picture of your mouse** | The mouse you are holding, in its own colour, in the header, on the Buttons tab and under *About this mouse*. VGN models use the product photo of VGN VHUB when that is installed (see [Mouse pictures](#mouse-pictures)); every other mouse gets a drawing, and you can choose a picture of your own. |
+| **Buttons** | Click a button on the picture of the mouse (or in the numbered list beside it) and pick its new job from a grid: mouse clicks, scroll up/down/tilt, firepower (rapid-fire), 180° turn-around, DPI functions, DPI while held (on VGN mice that have it), keyboard / media shortcuts including any Ctrl / Shift / Alt / Win combination you build yourself, profile and polling-rate switch, disable. Only functions the connected mouse really has are offered. |
 | **Macros** | Build onboard macros by typing text or picking keys; repeat-count, hold-to-repeat, or press-to-toggle modes; saved to the mouse. |
-| **Sensor & pro tuning** | Standard & Ultimate 11-level LOD (`0.7–1.7 mm`), Motion Sync, angle snapping, ripple control, 13K / 20K FPS competitive modes, sensor angle (`-30°..+30°`), debounce time, **Fast Trigger L/R**, **Scroll Bhop / Reverse / Debounce**, **Sensor Center Point V1/V2**, **Dynamic Sensitivity**, and **180° Turn-Around**. |
+| **Sensor & pro tuning** | Standard & Ultimate 11-level LOD (`0.7–1.7 mm`), Motion Sync, angle snapping, ripple control, 13K (NearLink) / 20K FPS competitive modes, sensor angle (`-30°..+30°`), debounce time, **Fast Trigger L/R**, **Scroll Bhop / Reverse / Debounce**, **Sensor Center Point V1/V2**, **Dynamic Sensitivity**, and **180° Turn-Around**. |
 | **Lighting** | DPI indicator LED, Receiver / 8K dongle LED modes & RGB, mouse accent / decoration LED. |
 | **Battery & power** | Charge, charging state, remaining time (NearLink) and cell voltage; sensor power mode, sleep timer, long-range wireless, wireless dongle pairing. |
 | **Profiles** | Switch between onboard profiles (up to 4). |
 | **Live updates** | Reacts to the mouse’s own status reports: charger plugged in or out, DPI button pressed, profile changed, mouse waking up. |
+
+#### Mouse pictures
+
+GearLite does not contain or download any of VGN's images. When VGN VHUB is installed on the PC, GearLite reads the one photo it needs from VHUB's own `app.asar` and shows it. Without VHUB, and for ATK / VXE mice, it draws the mouse itself. *About this mouse → Change picture…* takes any picture Windows can open (PNG, JPEG, WebP…); a copy is kept in `%APPDATA%\GearLite\images`.
+
+#### VGN models
+
+Names, sensors and limits follow VGN VHUB's own device table: the Dragonfly F1, F2, Y2 and 3 families that use the Compx protocol. Newer VGN mice with another protocol (Dragonfly 3 Pro and others) are recognised by name and left alone.
 
 ### ⌨ QMK / VIA keyboards
 
@@ -102,7 +111,7 @@ A pure Win32 tray icon (no OpenGL, ~2 MB private memory) that shows the mouse ba
 
 ### Download (prebuilt)
 
-Grab `GearLite.exe` from the [latest GitHub Release](https://github.com/Meanliss/gearlite/releases/latest) — it is a single standalone executable (3.7 MB, no installer needed). Double-click to run, or try it without hardware via `GearLite.exe --demo`.
+Grab `GearLite.exe` from the [latest GitHub Release](https://github.com/Meanliss/gearlite/releases/latest) — it is a single standalone executable (3.8 MB, no installer needed). Double-click to run, or try it without hardware via `GearLite.exe --demo`.
 
 ### Build from source
 
@@ -162,6 +171,8 @@ Copies the executable to `%LOCALAPPDATA%\Programs\GearLite`, adds a Start-menu s
 | ATK HeChi mice (A9 PRO MAX + 1K/8K dongles, `UP 0xFFA0`) | Full protocol support |
 | ATK Waizowl mice (Duckbill ELITE + 8K dongle-U, `PID 0x1282`/`0x1283` Feature Report ID 2) | Full protocol support |
 | VGN Dragonfly F2 Master / F2 Master+ (wired and 2.4 GHz receiver) | Developed and checked against an F2 Master+ |
+| VGN Dragonfly F1, F2, Y2 and 3 (Master, Master+, MasterGT) with the Compx protocol | Tables taken from VGN VHUB; not tried on the real mice |
+| VGN mice with a newer protocol (Dragonfly 3 Pro and others) | Recognised by name, not supported yet |
 | QMK keyboards with VIA enabled (protocol v9 – v12) | Developed with a Salane Okayu (60 %) |
 | VGN / Sparklink Hall Effect keyboards | Experimental |
 | QMK Hall Effect firmwares with a VIA custom channel | Experimental — enable it under *Keyboard → ⚙* |
@@ -194,7 +205,8 @@ gearlite/
     ├── mouse/
     │   ├── mod.rs              # Unified MouseDriver dispatcher + protocol unit tests
     │   ├── types.rs            # Shared MouseState, button functions & ATK tuning structs
-    │   ├── catalog.rs          # ATK/VXE/VGN CID/MID & USB catalogs + 11 sensor DPI codecs
+    │   ├── catalog.rs          # ATK/VXE/VGN CID/MID & USB catalogs + sensor DPI codecs
+    │   ├── vgn.rs              # VGN models as VGN VHUB lists them: names, sensors, colours, photo names
     │   ├── compx.rs            # Compx / JmServe HID protocol (UP 0xFF02 & 0xFF04)
     │   ├── bitmouse.rs         # BitMouse / NearLink HID protocol (UP 0xFF05)
     │   ├── holtek.rs           # Holtek HID Feature Report protocol (UP 0xFF10)
@@ -210,6 +222,7 @@ gearlite/
         ├── widgets.rs          # Theme, fonts, rows, chips, dialogs, notice bar
         ├── i18n.rs             # English / Vietnamese strings
         ├── mouse_view.rs       # Mouse pages
+        ├── picture.rs          # Picture of the mouse: VHUB photo, your own, or the drawing
         ├── keyboard_view.rs    # Keyboard pages
         ├── he_view.rs          # Hall Effect page
         └── demo.rs             # Demo devices and the screenshot tour
@@ -221,7 +234,7 @@ GearLite borrows the patterns that work well in Razer Synapse, Logitech G HUB, W
 
 - **Devices first.** The sidebar lists your devices with a status dot and battery (a bolt while charging); each page starts with a compact header — icon, name, status (link and receiver type, battery, current DPI and polling rate), reload and device info.
 - **An instrument, not a web page.** Graphite surfaces separated by hairlines instead of boxes in boxes; Bahnschrift (Windows' DIN face) for names, numbers and section labels; every icon is drawn as vectors, no emoji; blue only marks what is on, selected or the main action.
-- **Visual primary controls.** DPI levels are cards lit in their LED color, buttons are picked on a drawing of the mouse and their functions are tiles, the battery is a ten-cell gauge, keys are drawn as keycaps, light color is chosen on hue and saturation ramps, Hall Effect travel is a millimetre ruler.
+- **Visual primary controls.** DPI levels are cards lit in their LED color, buttons are picked on a picture of the mouse and their functions are tiles, the battery is a ten-cell gauge, keys are drawn as keycaps, light color is chosen on hue and saturation ramps, Hall Effect travel is a millimetre ruler.
 - **Settings read like Windows 11.** Name and a short explanation on the left, the control on the right, level with the name — nothing hidden behind hover.
 - **Say when things are saved.** Mouse and keymap changes are written immediately; keyboard macros and lighting have an explicit *Save*; Hall Effect settings have *Apply* because they can’t be read back. Every write is confirmed in the status bar, failures are explained in plain words with the raw error under “details”.
 - **Never block the window.** Device scanning runs on a worker thread; the tray process does the background polling when the window is closed.

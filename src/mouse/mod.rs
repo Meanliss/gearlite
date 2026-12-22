@@ -14,6 +14,7 @@ pub mod compx;
 pub mod hechi;
 pub mod holtek;
 pub mod types;
+pub mod vgn;
 pub mod waizowl;
 
 pub use catalog::{MouseProtocol, SensorType};
@@ -125,6 +126,16 @@ impl MouseDriver {
     /// True when any supported mouse interface is plugged in.
     pub fn any_present(api: &HidApi) -> bool {
         !candidates(api).is_empty()
+    }
+
+    /// A VGN mouse that is plugged in but speaks a protocol GearLite doesn't know yet.
+    pub fn unsupported_present(api: &HidApi) -> Option<&'static str> {
+        api.device_list().find_map(vgn::unsupported_name)
+    }
+
+    /// Whether this mouse can store key combinations and macros for its buttons.
+    pub fn supports_shortcuts(&self) -> bool {
+        matches!(self.state.protocol, MouseProtocol::Compx | MouseProtocol::BitMouse)
     }
 
     /// Whether the interface in use is a 2.4 GHz receiver.
@@ -679,9 +690,29 @@ mod tests {
 
         // PAW3955 Master 6-byte extended EEPROM
         for &dpi in &[400u32, 801, 1600, 39_999, 40_000, 45_000] {
-            let enc = compx::encode_paw3955_dpi(dpi, dpi);
+            let enc = compx::encode_paw3955_dpi(SensorType::Paw3955Master, dpi, dpi);
             assert_eq!(compx::CompxDriver::calc_crc(&enc), enc[5]);
             assert_eq!(compx::decode_paw3955_dpi(&enc), (dpi, dpi), "PAW3955 failed at {dpi}");
+        }
+
+        // VGN PAW3955: single steps up to 42000, then every other value
+        for &(dpi, flag) in &[(1u32, 0u8), (801, 0), (40_000, 0), (42_000, 0), (42_002, 0x11), (50_000, 0x11)] {
+            let enc = compx::encode_paw3955_dpi(SensorType::VgnPaw3955, dpi, dpi);
+            assert_eq!(enc[4], flag, "VGN PAW3955 flag at {dpi}");
+            assert_eq!(compx::decode_paw3955_dpi(&enc), (dpi, dpi), "VGN PAW3955 failed at {dpi}");
+        }
+        assert_eq!(SensorType::VgnPaw3955.snap_dpi(42_001), 42_000);
+
+        // VGN 42K never uses the "doubled" flag, VGN 36K does above 26000 (as VHUB writes them)
+        for &dpi in &[50u32, 800, 26_050, 30_000, 30_050, 42_000] {
+            let (xl, yl, ex) = SensorType::VgnPaw3950.encode_compx_dpi(dpi, dpi);
+            assert_eq!(ex & 0x11, 0);
+            assert_eq!(SensorType::VgnPaw3950.decode_compx_dpi(xl, yl, ex), (dpi, dpi));
+        }
+        for &(dpi, flag) in &[(800u32, 0u8), (26_000, 0), (26_100, 0x11), (36_000, 0x11)] {
+            let (xl, yl, ex) = SensorType::Vgn36k.encode_compx_dpi(dpi, dpi);
+            assert_eq!(ex & 0x11, flag, "VGN 36K flag at {dpi}");
+            assert_eq!(SensorType::Vgn36k.decode_compx_dpi(xl, yl, ex), (dpi, dpi));
         }
 
         // PAW3395SE & PAW3315 hardware LUTs
@@ -734,6 +765,8 @@ mod tests {
             MouseButtonFn::DpiCycle,
             MouseButtonFn::DpiPlus,
             MouseButtonFn::DpiMinus,
+            MouseButtonFn::DpiLock(400),
+            MouseButtonFn::DpiLock(50_000),
             MouseButtonFn::WheelUp,
             MouseButtonFn::WheelDown,
             MouseButtonFn::ScrollLeft,

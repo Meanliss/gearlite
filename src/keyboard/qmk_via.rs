@@ -152,6 +152,35 @@ impl Default for QmkState {
     }
 }
 
+/// Whether `resp` answers `sent`. Reads of a buffer are also matched by offset, so two chunks
+/// can't be swapped.
+fn is_reply_to(sent: &[u8], resp: &[u8; VIA_PACKET_SIZE]) -> bool {
+    let same = match sent[0] {
+        c if c == ViaCmd::DynamicKeymapGetBuffer as u8 || c == ViaCmd::MacroGetBuffer as u8 => 4,
+        c if c == ViaCmd::DynamicKeymapGetKeycode as u8 => 4,
+        c if c == ViaCmd::GetKeyboardValue as u8 => 2,
+        c if c == ViaCmd::CustomGetValue as u8 => 3,
+        _ => 1,
+    };
+    resp[0] == 0xFF || resp[..same] == sent[..same]
+}
+
+/// Keys that tell whether a keymap read in one block was cut into rows correctly: a few that
+/// do something on each layer, plus two corners.
+fn keys_to_verify(layer: &[Vec<u16>]) -> Vec<(usize, usize)> {
+    let (rows, cols) = (layer.len(), layer.first().map_or(0, Vec::len));
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let all = (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c)));
+    let used: Vec<_> = all.filter(|&(r, c)| r > 0 && layer[r][c] > 1).collect();
+    let mut keys = vec![(rows - 1, 0), (rows - 1, cols - 1)];
+    keys.extend([0, used.len() / 2, used.len().wrapping_sub(1)].iter().filter_map(|&i| used.get(i).copied()));
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 pub struct QmkViaDriver {
     device: Option<HidDevice>,
     pub state: QmkState,
@@ -219,23 +248,31 @@ impl QmkViaDriver {
         let n = payload.len().min(VIA_PACKET_SIZE);
         out[1..1 + n].copy_from_slice(&payload[..n]);
 
+        let read = |timeout_ms: i32| -> Result<Option<[u8; VIA_PACKET_SIZE]>, String> {
+            let mut buf = [0u8; VIA_PACKET_SIZE + 1];
+            let r = dev.read_timeout(&mut buf, timeout_ms).map_err(|e| format!("VIA read failed: {e}"))?;
+            let mut resp = [0u8; VIA_PACKET_SIZE];
+            let r = r.min(VIA_PACKET_SIZE);
+            resp[..r].copy_from_slice(&buf[..r]);
+            Ok((r > 0).then_some(resp))
+        };
+        // A reply that came after its timeout would be taken for the answer to this command,
+        // and every later one would be off by one: throw away what is still queued.
+        for _ in 0..32 {
+            if read(0)?.is_none() {
+                break;
+            }
+        }
         dev.write(&out)
             .map_err(|e| format!("VIA write failed: {e}"))?;
-
-        let mut buf = [0u8; VIA_PACKET_SIZE + 1];
-        let r = dev
-            .read_timeout(&mut buf, 300)
-            .map_err(|e| format!("VIA read failed: {e}"))?;
-        if r == 0 {
-            return Err("VIA read timeout".into());
+        // The keyboard answers with the same bytes it was sent, or 0xFF for "unknown command".
+        for _ in 0..8 {
+            let Some(resp) = read(300)? else { break };
+            if is_reply_to(&out[1..], &resp) {
+                return Ok(resp);
+            }
         }
-        let mut resp = [0u8; VIA_PACKET_SIZE];
-        if r >= VIA_PACKET_SIZE {
-            resp.copy_from_slice(&buf[..VIA_PACKET_SIZE]);
-        } else {
-            resp[..r].copy_from_slice(&buf[..r]);
-        }
-        Ok(resp)
+        Err("VIA read timeout".into())
     }
 
     fn send_recv_checked(&self, payload: &[u8]) -> Result<[u8; VIA_PACKET_SIZE], String> {
@@ -380,6 +417,10 @@ impl QmkViaDriver {
             }
         }
 
+        let get_key = |l: usize, r: usize, c: usize| -> Result<u16, String> {
+            let resp = self.send_recv_checked(&[ViaCmd::DynamicKeymapGetKeycode as u8, l as u8, r as u8, c as u8])?;
+            Ok(((resp[4] as u16) << 8) | (resp[5] as u16))
+        };
         let mut keymaps = vec![vec![vec![0u16; cols]; rows]; layers];
         if bulk_ok {
             for l in 0..layers {
@@ -390,18 +431,23 @@ impl QmkViaDriver {
                     }
                 }
             }
-        } else {
+            // The block has no row marks. The matrix size is a guess unless a VIA file gave
+            // it, and with a wrong one every key after the first row would be shown in the
+            // wrong place, so compare with keys asked for by position.
+            'check: for (l, layer) in keymaps.iter().enumerate() {
+                for (r, c) in keys_to_verify(layer) {
+                    if get_key(l, r, c)? != layer[r][c] {
+                        bulk_ok = false;
+                        break 'check;
+                    }
+                }
+            }
+        }
+        if !bulk_ok {
             for l in 0..layers {
                 for r in 0..rows {
                     for c in 0..cols {
-                        if let Ok(resp) = self.send_recv(&[
-                            ViaCmd::DynamicKeymapGetKeycode as u8,
-                            l as u8,
-                            r as u8,
-                            c as u8,
-                        ]) {
-                            keymaps[l][r][c] = ((resp[4] as u16) << 8) | (resp[5] as u16);
-                        }
+                        keymaps[l][r][c] = get_key(l, r, c)?;
                     }
                 }
             }
@@ -745,6 +791,10 @@ impl QmkViaDriver {
             self.send_recv_checked(&pkt)?;
             offset += chunk;
         }
+        // QMK plays no macro at all while the last byte of the buffer isn't 0: it marks an
+        // unfinished write (VIA sets it to 0xFF first), and fresh memory looks the same.
+        let [hi, lo] = ((buf_size - 1) as u16).to_be_bytes();
+        self.send_recv_checked(&[ViaCmd::MacroSetBuffer as u8, hi, lo, 1, 0])?;
         Ok(())
     }
 
@@ -807,5 +857,35 @@ impl QmkViaDriver {
     pub fn save_he_custom_channel(&self, channel: u8) -> Result<(), String> {
         self.send_recv_checked(&[ViaCmd::CustomSave as u8, channel])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_replies_are_not_mistaken_for_the_current_one() {
+        let sent = [ViaCmd::DynamicKeymapGetBuffer as u8, 0, 28, 28, 0, 0];
+        let mut resp = [0u8; VIA_PACKET_SIZE];
+        resp[..4].copy_from_slice(&[ViaCmd::DynamicKeymapGetBuffer as u8, 0, 0, 28]);
+        assert!(!is_reply_to(&sent, &resp), "chunk at another offset");
+        resp[2] = 28;
+        assert!(is_reply_to(&sent, &resp));
+        resp[0] = 0xFF;
+        assert!(is_reply_to(&sent, &resp), "unknown command");
+    }
+
+    #[test]
+    fn a_wrong_matrix_width_is_noticed() {
+        // A 3 x 5 keyboard whose last column is empty in row 0, so it was taken for 3 x 4.
+        let real = |r: usize, c: usize| if (r, c) == (0, 4) { 0 } else { (0x10 + r * 5 + c) as u16 };
+        let block: Vec<u16> = (0..3).flat_map(|r| (0..5).map(move |c| real(r, c))).collect();
+        let cut = |cols: usize| -> Vec<Vec<u16>> { (0..3).map(|r| block[r * cols..][..cols].to_vec()).collect() };
+        let wrong = |m: &[Vec<u16>]| keys_to_verify(m).iter().any(|&(r, c)| m[r][c] != real(r, c));
+        assert!(!wrong(&cut(5)));
+        assert!(wrong(&cut(4)));
+        assert!(keys_to_verify(&[]).is_empty());
+        assert_eq!(keys_to_verify(&[vec![1]]), [(0, 0)]);
     }
 }

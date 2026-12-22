@@ -54,7 +54,8 @@ const OPT_XY_DPI: u8 = 64;
 pub struct HoltekDriver {
     device: HidDevice,
     xy_dpi_supported: bool,
-    special_opts: u8,
+    /// Option bits as last read or written; `None` until they were read.
+    special_opts: Option<u8>,
 }
 
 impl HoltekDriver {
@@ -62,7 +63,7 @@ impl HoltekDriver {
         Self {
             device,
             xy_dpi_supported: false,
-            special_opts: 0,
+            special_opts: None,
         }
     }
 
@@ -188,7 +189,7 @@ impl HoltekDriver {
         // 4. Special options bitmask
         if let Ok(opt) = self.xfer(Cmd::GetMouseSpecialOption, &[], false) {
             let bits = opt[1];
-            self.special_opts = bits;
+            self.special_opts = Some(bits);
             st.motion_sync = (bits & OPT_MOTION_SYNC) != 0;
             st.angle_snapping = (bits & OPT_LINEAR) != 0;
             st.ripple_control = (bits & OPT_RIPPLE) != 0;
@@ -278,8 +279,20 @@ impl HoltekDriver {
         Ok(())
     }
 
+    /// Change options that share one byte. The state only changes once the mouse took it.
+    fn update_opts(&mut self, st: &mut MouseState, change: impl FnOnce(&mut MouseState)) -> Result<(), String> {
+        let mut next = st.clone();
+        change(&mut next);
+        self.write_special_opts(&next)?;
+        *st = next;
+        Ok(())
+    }
+
     fn write_special_opts(&mut self, st: &MouseState) -> Result<(), String> {
-        let mut bits = 0u8;
+        const KNOWN: u8 = OPT_MOTION_SYNC | OPT_LINEAR | OPT_RIPPLE | OPT_CORDED | OPT_SENSOR_ANGLE | OPT_LONG_DIST | OPT_XY_DPI;
+        // Without the current byte the other options in it would be reset.
+        let old = self.special_opts.ok_or("The mouse's options were not read yet; scan again")?;
+        let mut bits = old & !KNOWN;
         if st.motion_sync { bits |= OPT_MOTION_SYNC; }
         if st.angle_snapping { bits |= OPT_LINEAR; }
         if st.ripple_control { bits |= OPT_RIPPLE; }
@@ -288,7 +301,7 @@ impl HoltekDriver {
         if st.long_range_mode { bits |= OPT_LONG_DIST; }
         if self.xy_dpi_supported { bits |= OPT_XY_DPI; }
         self.xfer(Cmd::SetMouseSpecialOption, &[0, 0, bits], true)?;
-        self.special_opts = bits;
+        self.special_opts = Some(bits);
         Ok(())
     }
 
@@ -310,6 +323,11 @@ impl HoltekDriver {
 
     pub fn set_max_dpi_stages(&mut self, count: u8, st: &mut MouseState) -> Result<(), String> {
         let n = count.clamp(1, 8);
+        // Never leave the mouse on a level that is about to disappear.
+        if st.current_dpi_stage >= n {
+            self.xfer(Cmd::SetDpiStage, &[0, 0, n - 1], true)?;
+            st.current_dpi_stage = n - 1;
+        }
         self.xfer(Cmd::SetDpiConfig, &[0, 0, n], true)?;
         st.max_dpi_stages = n;
         Ok(())
@@ -353,28 +371,24 @@ impl HoltekDriver {
     }
 
     pub fn set_motion_sync(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        st.motion_sync = on;
-        self.write_special_opts(st)
+        self.update_opts(st, |s| s.motion_sync = on)
     }
 
     pub fn set_angle_snapping(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        st.angle_snapping = on;
-        self.write_special_opts(st)
+        self.update_opts(st, |s| s.angle_snapping = on)
     }
 
     pub fn set_ripple_control(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        st.ripple_control = on;
-        self.write_special_opts(st)
+        self.update_opts(st, |s| s.ripple_control = on)
     }
 
     pub fn set_sensor_mode(&mut self, mode: u8, st: &mut MouseState) -> Result<(), String> {
-        st.sensor_mode = mode.min(2);
-        self.write_special_opts(st)
+        // One bit: 2 = Corded, anything else is the normal mode.
+        self.update_opts(st, |s| s.sensor_mode = mode.clamp(1, 2))
     }
 
     pub fn set_long_range_mode(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        st.long_range_mode = on;
-        self.write_special_opts(st)
+        self.update_opts(st, |s| s.long_range_mode = on)
     }
 
     pub fn set_sleep_time_secs(&mut self, secs: u16, st: &mut MouseState) -> Result<(), String> {
@@ -387,9 +401,8 @@ impl HoltekDriver {
 
     pub fn set_angle_tune(&mut self, enabled: bool, deg: i8, st: &mut MouseState) -> Result<(), String> {
         self.xfer(Cmd::SetSensorAngle, &[0, 0, deg as u8], true)?;
-        st.angle_tune_enabled = enabled;
         st.angle_tune_deg = deg;
-        self.write_special_opts(st)
+        self.update_opts(st, |s| s.angle_tune_enabled = enabled)
     }
 
     pub fn set_dpi_led(&mut self, mode: u8, brightness: u8, speed: u8, st: &mut MouseState) -> Result<(), String> {
@@ -421,7 +434,7 @@ impl HoltekDriver {
 
     pub fn set_button(&mut self, index: usize, func: MouseButtonFn, st: &mut MouseState) -> Result<(), String> {
         if index >= 6 { return Err("Invalid button index".into()); }
-        let [v3, v2, v1, cls] = encode_holtek_button(func);
+        let [v3, v2, v1, cls] = encode_holtek_button(func).ok_or("This mouse has no such button function")?;
         self.send_no_reply(Cmd::SetKeyMatrix, &[0, index as u8, v3, v2, v1, cls])?;
         st.buttons[index] = func;
         Ok(())
@@ -501,15 +514,16 @@ fn decode_holtek_button(raw: [u8; 4]) -> MouseButtonFn {
         240 => match v1 {
             1 => MouseButtonFn::ProfileSwitch,
             2 => MouseButtonFn::ReportRateSwitch,
-            3 => MouseButtonFn::DpiLock,
+            3 => MouseButtonFn::DpiLock(0),
             _ => MouseButtonFn::Custom(cls, ((v1 as u16) << 8) | v3 as u16),
         },
         _ => MouseButtonFn::Custom(cls, ((v1 as u16) << 8) | v3 as u16),
     }
 }
 
-fn encode_holtek_button(func: MouseButtonFn) -> [u8; 4] {
-    match func {
+/// `None` for functions this mouse has no code for.
+fn encode_holtek_button(func: MouseButtonFn) -> Option<[u8; 4]> {
+    Some(match func {
         MouseButtonFn::Disable => [0, 0, 0, 1],
         MouseButtonFn::LeftClick => [240, 0, 0, 2],
         MouseButtonFn::RightClick => [241, 0, 0, 2],
@@ -525,8 +539,30 @@ fn encode_holtek_button(func: MouseButtonFn) -> [u8; 4] {
         MouseButtonFn::DpiMinus => [2, 0, 0, 11],
         MouseButtonFn::ProfileSwitch => [3, 0, 1, 240],
         MouseButtonFn::ReportRateSwitch => [3, 0, 2, 240],
-        MouseButtonFn::DpiLock => [200, 0, 3, 240],
+        MouseButtonFn::DpiLock(_) => [200, 0, 3, 240],
         MouseButtonFn::Firepower { interval_ms, count } => [240, interval_ms, count.max(1), 12],
-        _ => [0, 0, 0, 1],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_codes_match_what_the_ui_offers() {
+        use MouseButtonFn::*;
+        let st = MouseState { protocol: MouseProtocol::Holtek, ..Default::default() };
+        for f in [
+            LeftClick, RightClick, MiddleClick, Back, Forward, WheelUp, WheelDown, ScrollLeft, ScrollRight, DpiPlus,
+            DpiMinus, DpiCycle, DpiLock(0), ProfileSwitch, ReportRateSwitch, TurnAround, Disable, Shortcut,
+            Firepower { interval_ms: 50, count: 3 },
+        ] {
+            let code = encode_holtek_button(f);
+            assert_eq!(code.is_some(), st.supports_button(f), "{f:?}");
+            if let Some(c) = code {
+                assert_eq!(decode_holtek_button(c), f);
+            }
+        }
     }
 }

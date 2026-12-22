@@ -7,6 +7,7 @@ use crate::win_hid::HidDevice;
 
 use super::battery::{BatteryEstimator, BatteryReading};
 use super::catalog::{feat, lookup_cid_mid, MouseProtocol, SensorType};
+use super::vgn;
 use super::types::{status, DpiStage, MacroRepeatMode, MouseButtonFn, MouseMacro, MouseMacroStep, MouseState};
 
 pub const REPORT_ID: u8 = 0x08;
@@ -52,6 +53,7 @@ pub mod eeprom {
     pub const DPI_EFFECT_STATE: u16 = 82;
     pub const KEY_FUNCTION: u16 = 96;
     pub const DECORATION_LIGHT: u16 = 160;
+    pub const DECORATION_LIGHT_STATE: u16 = 167;
     pub const DEBOUNCE_TIME: u16 = 169;
     pub const MOTION_SYNC: u16 = 171;
     pub const SLEEP_TIME: u16 = 173;
@@ -312,7 +314,9 @@ impl CompxDriver {
         self.read_flash_range(eeprom::REPORT_RATE, eeprom::CURRENT_DPI + 2)?;
         st.max_dpi_stages = self.flash[eeprom::MAX_DPI_STAGE as usize].clamp(1, 8);
         st.current_dpi_stage = self.flash[eeprom::CURRENT_DPI as usize].min(7);
-        if st.sensor == SensorType::Paw3955Master {
+        if st.sensor.uses_extended_dpi() {
+            // Also decodes the report rate shown in the tray tooltip.
+            self.parse_flash_into_state(st);
             let idx = st.current_dpi_stage as usize;
             let _ = self.read_paw3955_dpi_stage(idx, st);
         } else {
@@ -344,20 +348,22 @@ impl CompxDriver {
                 }
             }
             self.parse_flash_into_state(st);
-            if st.sensor == SensorType::Paw3955Master {
+            if st.sensor.uses_extended_dpi() {
                 let _ = self.read_all_paw3955_dpi(st);
             }
-            for i in 0..6 {
-                if matches!(st.buttons[i], MouseButtonFn::Macro(_, _)) {
-                    let _ = self.read_macro_slot(i, st);
-                }
-            }
-        } else if flags & (status::DPI | status::REPORT_RATE) != 0 {
+            self.read_button_slots(st);
+        } else if flags & (status::DPI | status::REPORT_RATE | status::DPI_LIGHT | status::LIGHT) != 0 {
             if flags & status::REPORT_RATE != 0 {
                 self.read_flash_range(eeprom::REPORT_RATE, eeprom::REPORT_RATE + 2)?;
             }
             if flags & status::DPI != 0 {
                 self.read_flash_range(eeprom::CURRENT_DPI, eeprom::CURRENT_DPI + 2)?;
+            }
+            if flags & status::DPI_LIGHT != 0 {
+                self.read_flash_range(eeprom::DPI_EFFECT_MODE, eeprom::DPI_EFFECT_STATE + 2)?;
+            }
+            if flags & status::LIGHT != 0 {
+                self.read_flash_range(eeprom::DECORATION_LIGHT, eeprom::DECORATION_LIGHT_STATE + 2)?;
             }
             self.parse_flash_into_state(st);
         }
@@ -385,6 +391,9 @@ impl CompxDriver {
                 5 => { st.is_wired = false; st.max_report_rate = 8000; }
                 _ => { st.max_report_rate = 8000; }
             }
+            // The receiver remembers its mouse, so the name and picture are right even while
+            // the mouse sleeps.
+            apply_cid_mid_identity(st);
         }
 
         // 2. Online & Battery
@@ -406,9 +415,10 @@ impl CompxDriver {
         if let Ok(ver) = self.send_cmd(Command::ReadVersionId, &[]) {
             if ver[1] == 0 {
                 st.fw_device = format!("v{:X}.{:02X}", ver[5], ver[6]);
+                // The same bit announces a 13K FPS sensor mode, but how that mode is stored on
+                // these mice is unknown (writing it fell back to "Corded"), so it isn't offered.
                 if (ver[7] & 0x01) != 0 {
-                    st.features |= feat::TURN_AROUND | feat::FPS_13K;
-                    st.fps_13k_supported = true;
+                    st.features |= feat::TURN_AROUND;
                 }
             }
         }
@@ -467,7 +477,7 @@ impl CompxDriver {
         self.parse_flash_into_state(st);
 
         // 9. Extended ATK EEPROM blocks (only when supported by sensor / model!)
-        if st.sensor == SensorType::Paw3955Master {
+        if st.sensor.uses_extended_dpi() {
             let _ = self.read_all_paw3955_dpi(st);
             let _ = self.read_dynamic_sensitivity(st);
         }
@@ -511,12 +521,8 @@ impl CompxDriver {
             }
         }
 
-        // 10. Macro slots bound to buttons
-        for i in 0..6 {
-            if matches!(st.buttons[i], MouseButtonFn::Macro(_, _)) {
-                let _ = self.read_macro_slot(i, st);
-            }
-        }
+        // 10. Macros and shortcuts bound to buttons
+        self.read_button_slots(st);
 
         Ok(())
     }
@@ -567,7 +573,7 @@ impl CompxDriver {
         for i in 0..8 {
             let caddr = eeprom::DPI_COLOR as usize + i * 4;
             let color = [f[caddr], f[caddr + 1], f[caddr + 2]];
-            if st.sensor != SensorType::Paw3955Master {
+            if !st.sensor.uses_extended_dpi() {
                 let addr = eeprom::DPI_VALUE as usize + i * 4;
                 let (x, y) = st.sensor.decode_compx_dpi(f[addr], f[addr + 1], f[addr + 2]);
                 st.dpis[i] = DpiStage { x, y, color };
@@ -597,7 +603,10 @@ impl CompxDriver {
             let d = &f[eeprom::DECORATION_LIGHT as usize..eeprom::DECORATION_LIGHT as usize + 7];
             if Self::calc_crc(d) == d[6] {
                 st.decoration_led.supported = true;
-                st.decoration_led.mode = d[0];
+                // A separate byte switches the light off without losing its mode.
+                let s = eeprom::DECORATION_LIGHT_STATE as usize;
+                let off = f[s] == 0 && Self::crc_valid(f[s], f[s + 1]);
+                st.decoration_led.mode = if off { 0 } else { d[0] };
                 st.decoration_led.color = [d[1], d[2], d[3]];
                 st.decoration_led.speed = decode_059(d[4]);
                 st.decoration_led.brightness = decode_059(d[5]);
@@ -622,7 +631,9 @@ impl CompxDriver {
 
         // Rolling delay (addr 227..229)
         let rd_a = eeprom::ROLLING_DELAY as usize;
-        if Self::crc_valid(f[rd_a], f[rd_a + 1]) {
+        // VGN mice other than the PAW3955 ones hold a valid value here but ignore it.
+        let vgn_ignores_it = vgn::lookup(st.vid, st.pid, st.cid, st.mid).is_some() && !st.has_feat(feat::WHEEL_DEBOUNCE);
+        if Self::crc_valid(f[rd_a], f[rd_a + 1]) && !vgn_ignores_it {
             st.rolling_delay_supported = true;
             st.rolling_delay = f[rd_a];
         }
@@ -720,7 +731,12 @@ impl CompxDriver {
     }
 
     pub fn set_max_dpi_stages(&mut self, count: u8, st: &mut MouseState) -> Result<(), String> {
-        self.write_eeprom_u8(eeprom::MAX_DPI_STAGE, count.clamp(1, 8))?;
+        let count = count.clamp(1, st.dpi_stage_limit);
+        // Never leave the mouse on a level that is about to disappear.
+        if st.current_dpi_stage >= count {
+            self.write_eeprom_u8(eeprom::CURRENT_DPI, count - 1)?;
+        }
+        self.write_eeprom_u8(eeprom::MAX_DPI_STAGE, count)?;
         self.parse_flash_into_state(st);
         Ok(())
     }
@@ -729,10 +745,10 @@ impl CompxDriver {
         if index >= 8 {
             return Err("Invalid DPI stage".into());
         }
-        if st.sensor == SensorType::Paw3955Master {
+        if st.sensor.uses_extended_dpi() {
             let x = st.sensor.snap_dpi(dpi_x);
             let y = st.sensor.snap_dpi(dpi_y);
-            let data = encode_paw3955_dpi(x, y);
+            let data = encode_paw3955_dpi(st.sensor, x, y);
             let addr = eeprom::PAW3955_DPI_BASE + (index as u16) * 6;
             self.write_eeprom_slice(addr, &data)?;
             st.dpis[index].x = x;
@@ -808,9 +824,20 @@ impl CompxDriver {
     }
 
     pub fn set_decoration_led(&mut self, mode: u8, color: [u8; 3], brightness: u8, speed: u8, st: &mut MouseState) -> Result<(), String> {
-        let mut data = [mode, color[0], color[1], color[2], encode_059(speed), encode_059(brightness), 0];
-        data[6] = Self::calc_crc(&data);
-        self.write_eeprom_slice(eeprom::DECORATION_LIGHT, &data)?;
+        // Only mice that keep a valid on/off byte get it written.
+        let s = eeprom::DECORATION_LIGHT_STATE as usize;
+        let has_switch = self.flash[s] <= 1 && Self::crc_valid(self.flash[s], self.flash[s + 1]);
+        if has_switch {
+            let on = (mode != 0) as u8;
+            if self.flash[s] != on {
+                self.write_eeprom_u8(eeprom::DECORATION_LIGHT_STATE, on)?;
+            }
+        }
+        if mode != 0 || !has_switch {
+            let mut data = [mode, color[0], color[1], color[2], encode_059(speed), encode_059(brightness), 0];
+            data[6] = Self::calc_crc(&data);
+            self.write_eeprom_slice(eeprom::DECORATION_LIGHT, &data)?;
+        }
         self.parse_flash_into_state(st);
         Ok(())
     }
@@ -914,7 +941,8 @@ impl CompxDriver {
     }
 
     pub fn set_rolling_delay(&mut self, delay: u8, st: &mut MouseState) -> Result<(), String> {
-        self.write_eeprom_u8(eeprom::ROLLING_DELAY, delay)?;
+        let (lo, hi) = st.rolling_delay_range;
+        self.write_eeprom_u8(eeprom::ROLLING_DELAY, delay.clamp(lo, hi))?;
         self.parse_flash_into_state(st);
         Ok(())
     }
@@ -1001,20 +1029,19 @@ impl CompxDriver {
         st.profile = profile;
         self.read_flash_range(0, 256)?;
         self.parse_flash_into_state(st);
-        if st.sensor == SensorType::Paw3955Master {
+        if st.sensor.uses_extended_dpi() {
             let _ = self.read_all_paw3955_dpi(st);
         }
-        for i in 0..6 {
-            if matches!(st.buttons[i], MouseButtonFn::Macro(_, _)) {
-                let _ = self.read_macro_slot(i, st);
-            }
-        }
+        self.read_button_slots(st);
         Ok(())
     }
 
     pub fn set_button(&mut self, index: usize, func: MouseButtonFn, st: &mut MouseState) -> Result<(), String> {
         if index >= 6 {
             return Err("Invalid button index".into());
+        }
+        if !st.supports_button(func) {
+            return Err("This mouse has no such button function".into());
         }
         let (t, p) = func.to_compx_raw();
         let mut data = [t, (p >> 8) as u8, (p & 0xFF) as u8, 0];
@@ -1031,12 +1058,12 @@ impl CompxDriver {
         }
         let mut buf = Vec::with_capacity(keys.len() * 6 + 2);
         buf.push((keys.len() * 2) as u8);
-        for &(ktype, code) in keys {
+        for (ktype, code) in keys.iter().map(|&(t, c)| key_to_wire(t, c)) {
             buf.push(ktype | 0x80);
             buf.push((code & 0xFF) as u8);
             buf.push((code >> 8) as u8);
         }
-        for &(ktype, code) in keys.iter().rev() {
+        for (ktype, code) in keys.iter().rev().map(|&(t, c)| key_to_wire(t, c)) {
             buf.push(ktype | 0x40);
             buf.push((code & 0xFF) as u8);
             buf.push((code >> 8) as u8);
@@ -1047,7 +1074,24 @@ impl CompxDriver {
 
         let addr = eeprom::SHORTCUT_KEY + (index as u16) * 32;
         self.write_eeprom_slice(addr, &buf)?;
+        st.shortcuts[index] = keys.to_vec();
         self.set_button(index, MouseButtonFn::Shortcut, st)
+    }
+
+    /// Read what the buttons that need more than a function code (macros, shortcuts) do.
+    fn read_button_slots(&mut self, st: &mut MouseState) {
+        for i in 0..6 {
+            match st.buttons[i] {
+                MouseButtonFn::Macro(_, _) => {
+                    let _ = self.read_macro_slot(i, st);
+                }
+                MouseButtonFn::Shortcut => {
+                    let addr = eeprom::SHORTCUT_KEY + (i as u16) * 32;
+                    st.shortcuts[i] = self.read_eeprom_bytes(addr, 32).map(|b| parse_shortcut(&b)).unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn read_macro_slot(&mut self, index: usize, st: &mut MouseState) -> Result<(), String> {
@@ -1091,8 +1135,8 @@ impl CompxDriver {
                 let meta = body[off];
                 let status = meta >> 6;
                 let is_up = status != 2;
-                let key_type = meta & 0x0F;
-                let code = (body[off + 1] as u16) | ((body[off + 2] as u16) << 8);
+                let raw_code = (body[off + 1] as u16) | ((body[off + 2] as u16) << 8);
+                let (key_type, code) = key_from_wire(meta & 0x0F, raw_code);
                 let delay_ms = ((body[off + 3] as u16) << 8) | (body[off + 4] as u16);
                 steps.push(MouseMacroStep { is_up, key_type, code, delay_ms });
             }
@@ -1105,9 +1149,12 @@ impl CompxDriver {
         if index >= 6 {
             return Err("Invalid macro slot".into());
         }
-        let name_bytes = mac.name.as_bytes();
-        let name_len = name_bytes.len().min(30);
-        let step_count = mac.steps.len().min(70);
+        if mac.steps.len() > 70 {
+            return Err("Macro is longer than the 70 steps the mouse can store".into());
+        }
+        let name_bytes = utf8_prefix(&mac.name, 30).as_bytes();
+        let name_len = name_bytes.len();
+        let step_count = mac.steps.len();
 
         let mut buf = vec![0xFFu8; 33 + step_count * 5];
         buf[0] = name_len as u8;
@@ -1115,11 +1162,12 @@ impl CompxDriver {
         buf[31] = step_count as u8;
 
         let mut tmp = Vec::with_capacity(step_count * 5 + 1);
-        for s in mac.steps.iter().take(step_count) {
+        for s in &mac.steps {
+            let (key_type, code) = key_to_wire(s.key_type, s.code);
             let status: u8 = if s.is_up { 1 } else { 2 };
-            tmp.push((status << 6) | (s.key_type & 0x0F));
-            tmp.push((s.code & 0xFF) as u8);
-            tmp.push((s.code >> 8) as u8);
+            tmp.push((status << 6) | (key_type & 0x0F));
+            tmp.push((code & 0xFF) as u8);
+            tmp.push((code >> 8) as u8);
             tmp.push((s.delay_ms >> 8) as u8);
             tmp.push((s.delay_ms & 0xFF) as u8);
         }
@@ -1170,7 +1218,69 @@ impl CompxDriver {
     }
 }
 
+/// Modifier keys travel as key type 0 with one bit per key (Ctrl 1, Shift 2, Alt 4, Win 8,
+/// right-hand ones 16..=128), not as their HID usage 0xE0..=0xE7.
+fn key_to_wire(key_type: u8, code: u16) -> (u8, u16) {
+    match (key_type, code) {
+        (1, 0xE0..=0xE7) => (0, 1 << (code - 0xE0)),
+        other => other,
+    }
+}
+
+fn key_from_wire(key_type: u8, code: u16) -> (u8, u16) {
+    if key_type == 0 && code.is_power_of_two() && code <= 0x80 {
+        (1, 0xE0 + code.trailing_zeros() as u16)
+    } else {
+        (key_type, code)
+    }
+}
+
+/// Keys of a shortcut slot: a count, then every key going down, then every key going up.
+/// Empty when the slot is damaged, or was written by GearLite 0.2.1 or older, which stored
+/// Ctrl / Shift / Alt / Win in a form the mouse does not understand.
+fn parse_shortcut(slot: &[u8]) -> Vec<(u8, u16)> {
+    let count = *slot.first().unwrap_or(&0) as usize;
+    if count == 0 || count % 2 != 0 || 1 + count * 3 > slot.len() {
+        return Vec::new();
+    }
+    let raw = slot[1..1 + count / 2 * 3].chunks_exact(3).map(|k| (k[0] & 0x0F, u16::from_le_bytes([k[1], k[2]])));
+    if raw.clone().any(|(t, c)| t == 1 && (0xE0..=0xE7).contains(&c)) {
+        return Vec::new();
+    }
+    raw.map(|(t, c)| key_from_wire(t, c)).collect()
+}
+
+/// Longest start of `s` that fits in `max` bytes without cutting a character in half.
+fn utf8_prefix(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn apply_cid_mid_identity(st: &mut MouseState) {
+    st.look = vgn::look_of(st.vid, st.pid, st.cid, st.mid);
+    if let Some(m) = vgn::lookup(st.vid, st.pid, st.cid, st.mid) {
+        if !m.name.is_empty() {
+            st.product_name = m.name.into();
+        }
+        st.sensor = m.sensor;
+        let dongle_bits = st.features & (feat::SINGLE_RGB_DONGLE | feat::NO_DONGLE_RGB);
+        st.features = m.features | dongle_bits;
+        st.fps_20k_supported = m.sensor == SensorType::VgnPaw3955
+            || (st.cid == 118 && st.mid > 16 && ![25, 26, 27].contains(&st.mid));
+        match m.sensor {
+            SensorType::VgnPaw3955 => {
+                st.max_report_rate = 8000;
+                st.dpi_stage_limit = 6;
+                st.rolling_delay_range = (10, 100);
+            }
+            SensorType::Paw3311 => st.max_report_rate = 1000,
+            _ => {}
+        }
+        return;
+    }
     if let Some(info) = lookup_cid_mid(MouseProtocol::Compx, st.cid, st.mid) {
         if !info.name.is_empty() && info.name != "Mouse" {
             st.product_name = info.name.into();
@@ -1179,19 +1289,7 @@ fn apply_cid_mid_identity(st: &mut MouseState) {
         // Preserve dongle-specific flags from USB entry while merging mouse features
         let dongle_bits = st.features & (feat::SINGLE_RGB_DONGLE | feat::NO_DONGLE_RGB);
         st.features = info.features | dongle_bits;
-        st.fps_20k_supported = st.cid == 118 && st.mid > 16 && ![25, 26, 27].contains(&st.mid);
-    } else {
-        // Fallback VGN JmServe heuristic (preserved from original GearLite)
-        st.fps_20k_supported = st.cid == 118 && st.mid > 16 && ![25, 26, 27].contains(&st.mid);
-        const PAW3950_MIDS: &[u8] = &[
-            1, 2, 3, 6, 7, 8, 21, 22, 23, 24, 32, 33, 34, 35, 38, 39, 40, 41, 42, 46, 48, 56,
-        ];
-        if [64337, 64336, 62737, 4152, 6706].contains(&st.pid) {
-            st.sensor = SensorType::Paw3311;
-            st.max_report_rate = 1000;
-        } else if (st.cid == 109 || st.cid == 118) && PAW3950_MIDS.contains(&st.mid) {
-            st.sensor = SensorType::Paw3950;
-        }
+        st.fps_20k_supported = false;
     }
 }
 
@@ -1213,10 +1311,12 @@ pub fn decode_paw3955_dpi(b: &[u8]) -> (u32, u32) {
     (x, y)
 }
 
-pub fn encode_paw3955_dpi(x: u32, y: u32) -> [u8; 6] {
+pub fn encode_paw3955_dpi(sensor: SensorType, x: u32, y: u32) -> [u8; 6] {
+    // First DPI stored as half its value plus a "doubled" flag.
+    let doubled_from = if sensor == SensorType::VgnPaw3955 { 42_002 } else { 40_000 };
     let enc = |v: u32| -> (u16, bool) {
         let c = v.max(1);
-        if c < 40_000 {
+        if c < doubled_from {
             ((c - 1) as u16, false)
         } else {
             let half = (c & !1) / 2;
@@ -1247,4 +1347,69 @@ fn encode_059(level: u8) -> u8 {
 
 fn decode_059(raw: u8) -> u8 {
     match raw { 0..=2 => 0, 3..=7 => 1, _ => 2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_use_vhub_bit_codes_both_ways() {
+        assert_eq!(key_to_wire(1, 0xE0), (0, 1)); // Ctrl
+        assert_eq!(key_to_wire(1, 0xE1), (0, 2)); // Shift
+        assert_eq!(key_to_wire(1, 0xE3), (0, 8)); // Win
+        assert_eq!(key_to_wire(1, 0xE7), (0, 128)); // right Win
+        // Everything else is untouched
+        assert_eq!(key_to_wire(1, 0x06), (1, 0x06));
+        assert_eq!(key_to_wire(2, 0x00E9), (2, 0x00E9));
+        for code in 0xE0..=0xE7 {
+            let (t, c) = key_to_wire(1, code);
+            assert_eq!(key_from_wire(t, c), (1, code));
+        }
+        assert_eq!(key_from_wire(1, 0x04), (1, 0x04));
+    }
+
+    #[test]
+    fn shortcut_slots_are_read_back() {
+        // Ctrl+C the way VHUB writes it: Ctrl down, C down, C up, Ctrl up.
+        let mut slot = vec![4, 0x80, 1, 0, 0x81, 0x06, 0, 0x41, 0x06, 0, 0x40, 1, 0, 0];
+        slot.resize(32, 0xFF);
+        assert_eq!(parse_shortcut(&slot), [(1, 0xE0), (1, 0x06)]);
+        // Volume up
+        assert_eq!(parse_shortcut(&[2, 0x82, 0xE9, 0, 0x42, 0xE9, 0, 0]), [(2, 0xE9)]);
+        // Written by an older GearLite: reported as unknown so it can be set again
+        assert!(parse_shortcut(&[4, 0x81, 0xE0, 0, 0x81, 0x06, 0, 0x41, 0x06, 0, 0x41, 0xE0, 0]).is_empty());
+        // Erased memory
+        assert!(parse_shortcut(&[0xFF; 32]).is_empty());
+        assert!(parse_shortcut(&[]).is_empty());
+    }
+
+    #[test]
+    fn macro_names_are_cut_between_characters() {
+        assert_eq!(utf8_prefix("gg", 30), "gg");
+        let name = "nạp đạn nhanh rồi đổi súng"; // 26 characters, more than 30 bytes
+        let cut = utf8_prefix(name, 30);
+        assert!(cut.len() <= 30 && name.starts_with(cut));
+        assert_eq!(utf8_prefix("đ", 1), "");
+    }
+
+    #[test]
+    fn identity_sets_limits_of_the_real_model() {
+        let mut st = MouseState { vid: 0x391D, pid: 0x1A1A, cid: 118, mid: 59, ..MouseState::default() };
+        apply_cid_mid_identity(&mut st);
+        assert_eq!(st.product_name, "VGN Dragonfly 3 MasterGT");
+        assert_eq!((st.dpi_stage_limit, st.rolling_delay_range), (6, (10, 100)));
+        assert!(st.fps_20k_supported && st.supports_button(MouseButtonFn::DpiLock(400)));
+
+        let mut st = MouseState { vid: 0x3554, pid: 0xFB56, cid: 118, mid: 32, ..MouseState::default() };
+        apply_cid_mid_identity(&mut st);
+        assert_eq!(st.product_name, "VGN Dragonfly F2 Master+");
+        assert_eq!((st.sensor.max_dpi(), st.dpi_stage_limit), (42_000, 8));
+        assert!(st.fps_20k_supported && !st.supports_button(MouseButtonFn::DpiLock(400)));
+
+        // ATK mice still come from the ATK HUB table
+        let mut st = MouseState { vid: 0x373B, pid: 0x102E, cid: 2, mid: 42, ..MouseState::default() };
+        apply_cid_mid_identity(&mut st);
+        assert_eq!((st.product_name.as_str(), st.sensor), ("ATK F1 Ultimate", SensorType::Paw3950Ultra));
+    }
 }

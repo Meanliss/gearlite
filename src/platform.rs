@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Registry::{
             RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+            RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
             REG_SZ,
         },
         Threading::{
@@ -208,6 +208,43 @@ pub fn is_autostart_enabled() -> bool {
     {
         false
     }
+}
+
+/// Path of `VGN VHUB.exe` as its installer registered it, when VHUB is installed.
+pub fn vhub_exe_from_registry() -> Option<std::path::PathBuf> {
+    // The installer derives this ID from the app's name, so it is the same on every PC.
+    #[cfg(windows)]
+    {
+        const KEY: &str =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\0ab70d9d-4404-5a2a-bc5d-862d6df86ead";
+        let icon = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .into_iter()
+            .find_map(|root| read_registry_string(root, KEY, "DisplayIcon"))?;
+        // "C:\...\VGN VHUB.exe,0"
+        let path = icon.rsplit_once(',').map_or(icon.as_str(), |(p, _)| p);
+        Some(path.trim_matches('"').into())
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(windows)]
+fn read_registry_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
+    let (subkey, value) = (to_wide(subkey), to_wide(value));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let mut kind = 0u32;
+    let ok = unsafe {
+        if RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let r = RegQueryValueExW(hkey, value.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr().cast(), &mut size);
+        RegCloseKey(hkey);
+        r == 0 && kind == REG_SZ
+    };
+    let len = (size as usize / 2).min(buf.len());
+    ok.then(|| String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').to_string())
 }
 
 /// Add or remove the "start with Windows" entry. `lang` is passed on to the tray process.

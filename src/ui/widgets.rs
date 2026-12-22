@@ -524,17 +524,33 @@ pub fn battery_glyph(p: &egui::Painter, rect: Rect, level: u8, color: Color32) {
 
 /// Page header for a device: drawn icon on a tile, name, status items, actions on the right.
 pub fn device_header(ui: &mut Ui, icon: Icon, title: &str, chips: &[Chip], right: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
+    let art = |ui: &mut Ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             p.rect(rect, CornerRadius::same(14), pal::CARD, Stroke::new(1.0_f32, pal::LINE), StrokeKind::Inside);
             icons::paint(p, Rect::from_center_size(rect.center(), vec2(30.0, 30.0)), icon, pal::TEXT);
         }
+    };
+    device_header_with(ui, art, title, chips, right);
+}
+
+/// The same header with a picture (`art`) in place of the icon.
+pub fn device_header_with(
+    ui: &mut Ui,
+    art: impl FnOnce(&mut Ui),
+    title: &str,
+    chips: &[Chip],
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        let top = ui.cursor().top();
+        art(ui);
+        let spare = (ui.min_rect().bottom() - top - 56.0).max(0.0);
         ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(2.0);
+            ui.add_space(2.0 + spare * 0.5);
             ui.label(display(title, 25.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(18.0, 4.0);

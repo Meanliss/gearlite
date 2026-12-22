@@ -4,6 +4,7 @@ pub mod i18n;
 pub mod icons;
 pub mod keyboard_view;
 pub mod mouse_view;
+pub mod picture;
 pub mod widgets;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -83,6 +84,8 @@ struct ScanResult {
     mouse: VgnMouseDriver,
     qmk: QmkViaDriver,
     sparklink: SparklinkHeDriver,
+    /// A VGN mouse GearLite recognises but can't talk to.
+    unsupported: Option<&'static str>,
     errors: Vec<String>,
 }
 
@@ -188,6 +191,7 @@ impl GearLiteApp {
 
     fn load_demo(&mut self) {
         demo::fill(&mut self.mouse, &mut self.qmk, &mut self.sparklink);
+        self.mouse_ui.pictures.custom_dir = None;
         self.reset_device_ui();
         if !self.user_picked_page {
             self.pick_landing_page();
@@ -224,8 +228,10 @@ impl GearLiteApp {
             let mut qmk = QmkViaDriver::new();
             let mut sparklink = SparklinkHeDriver::new();
             let mut errors = Vec::new();
+            let mut unsupported = None;
             match &hid {
                 Some(api) => {
+                    unsupported = VgnMouseDriver::unsupported_present(api);
                     if let Err(e) = mouse.connect(api) {
                         errors.push(format!("{}: {e}", tr("Mouse", "Chuột")));
                     }
@@ -238,7 +244,7 @@ impl GearLiteApp {
                 }
                 None => errors.push(tr("Windows HID unavailable", "Không truy cập được Windows HID").into()),
             }
-            let _ = tx.send(ScanResult { mouse, qmk, sparklink, errors });
+            let _ = tx.send(ScanResult { mouse, qmk, sparklink, unsupported, errors });
             ctx.request_repaint();
         });
         self.scan_rx = Some(rx);
@@ -319,6 +325,7 @@ impl GearLiteApp {
         self.mouse = res.mouse;
         self.qmk = res.qmk;
         self.sparklink = res.sparklink;
+        self.mouse_ui.unsupported = res.unsupported;
         self.reset_device_ui();
         self.wake_poll_backoff = false;
         self.poll_err_streak = 0;
@@ -336,6 +343,8 @@ impl GearLiteApp {
                 ),
                 Some(res.errors.join("\n")),
             );
+        } else if let (true, Some(name)) = (found.is_empty(), res.unsupported) {
+            self.fb.warn(tr("{m} isn't supported yet.", "Chưa hỗ trợ {m}.").replace("{m}", name));
         } else if found.is_empty() {
             self.fb.warn(tr(
                 "No supported mouse or keyboard found.",

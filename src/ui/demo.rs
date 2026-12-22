@@ -161,6 +161,7 @@ mod tour {
 
     use super::super::i18n::{self, Lang};
     use super::super::keyboard_view::KbTab;
+    use crate::mouse::vgn;
     use super::super::mouse_view::MouseTab;
     use super::super::{GearLiteApp, Page};
 
@@ -169,6 +170,8 @@ mod tour {
         step: usize,
         frame: u32,
         waiting: bool,
+        /// Screenshots being written: slow in a debug build, so each gets its own thread.
+        writers: Vec<std::thread::JoinHandle<()>>,
     }
 
     type Step = (&'static str, fn(&mut GearLiteApp));
@@ -229,6 +232,37 @@ mod tour {
                 a.kb_ui.tab = KbTab::Keymap;
                 a.kb_ui.selected = Some((4, 11));
             }),
+            // With VGN VHUB installed these show its product photo, otherwise the drawing.
+            ("19_photo_buttons", |a| {
+                a.go(Page::Mouse);
+                let st = &mut a.mouse.state;
+                (st.vid, st.pid, st.cid, st.mid) = (0x3554, 0xFB56, 118, 32);
+                st.product_name = "VGN Dragonfly F2 Master+".into();
+                st.look = vgn::look_of(st.vid, st.pid, st.cid, st.mid);
+                a.mouse_ui.tab = MouseTab::Buttons;
+            }),
+            ("20_photo_device", |a| a.mouse_ui.open_device_info()),
+            ("21_photo_asleep", |a| {
+                a.mouse_ui.close_dialogs();
+                a.mouse.state.online = false;
+            }),
+            ("22_shortcut_dialog", |a| {
+                a.mouse.state.online = true;
+                a.mouse_ui.open_shortcut_editor(3, &[(1, 0xE0), (1, 0xE1), (1, 0x17)]);
+            }),
+            ("23_drawing_white", |a| {
+                a.mouse_ui.close_dialogs();
+                a.mouse.state.look = vgn::Look { body: [236, 236, 238], photo: "" };
+                a.mouse.state.mid = 0;
+            }),
+            ("24_small_window", |a| {
+                a.mouse.state.buttons[3] = crate::mouse::MouseButtonFn::Shortcut;
+                a.mouse.state.shortcuts[3] = vec![(1, 0xE0), (1, 0xE1), (1, 0x17)];
+            }),
+            ("25_unsupported", |a| {
+                a.mouse = crate::mouse::VgnMouseDriver::new();
+                a.mouse_ui.unsupported = Some("VGN Dragonfly 3 Pro");
+            }),
         ]
     }
 
@@ -240,7 +274,7 @@ mod tour {
             i18n::set_lang(lang);
             self.prefs.lang = Some(lang);
             self.load_demo();
-            self.tour = Some(Tour { dir, step: 0, frame: 0, waiting: false });
+            self.tour = Some(Tour { dir, step: 0, frame: 0, waiting: false, writers: Vec::new() });
         }
 
         pub(in crate::ui) fn tour_tick(&mut self, ctx: &egui::Context) {
@@ -256,9 +290,11 @@ mod tour {
             if let Some(img) = shot {
                 if let Some((name, _)) = steps.get(tour.step) {
                     let path = tour.dir.join(format!("{name}.png"));
-                    if let Err(e) = write_png(&path, &img) {
-                        eprintln!("[tour] {}: {e}", path.display());
-                    }
+                    tour.writers.push(std::thread::spawn(move || {
+                        if let Err(e) = write_png(&path, &img) {
+                            eprintln!("[tour] {}: {e}", path.display());
+                        }
+                    }));
                 }
                 tour.step += 1;
                 tour.frame = 0;
@@ -266,10 +302,19 @@ mod tour {
             }
 
             if tour.step >= steps.len() {
+                for w in tour.writers.drain(..) {
+                    let _ = w.join();
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if !tour.waiting {
+                let small = steps[tour.step].0.contains("small_window");
                 if tour.frame == 0 {
                     (steps[tour.step].1)(self);
+                    // The smallest size the window allows, to check that nothing is cut off.
+                    let size = if small { egui::vec2(880.0, 580.0) } else { egui::vec2(1040.0, 700.0) };
+                    if ctx.screen_rect().size() != size {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
                 }
                 tour.frame += 1;
                 // A minimized / zero-size window has nothing to capture (and egui_glow would
@@ -281,7 +326,7 @@ mod tour {
                 if hidden {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     tour.frame = 1;
-                } else if tour.frame >= 5 {
+                } else if tour.frame >= if small { 20 } else { 5 } && !self.mouse_ui.pictures.loading() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                     tour.waiting = true;
                 }

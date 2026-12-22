@@ -1,12 +1,15 @@
 //! Shared state and domain types across all VGN / VXE / ATK mouse protocols.
 
 use super::catalog::{feat, MouseProtocol, SensorType};
+use super::vgn::Look;
 
 /// Bits returned by `poll_status()` indicating what the mouse changed on its own.
 pub mod status {
     pub const DPI: u8 = 0x01;
     pub const REPORT_RATE: u8 = 0x02;
     pub const PROFILE: u8 = 0x04;
+    pub const DPI_LIGHT: u8 = 0x08;
+    pub const LIGHT: u8 = 0x20;
     pub const BATTERY: u8 = 0x40;
 }
 
@@ -46,7 +49,8 @@ pub enum MouseButtonFn {
     DpiCycle,
     DpiPlus,
     DpiMinus,
-    DpiLock,
+    /// Hold this DPI while the button is down.
+    DpiLock(u16),
     WheelUp,
     WheelDown,
     ScrollLeft,
@@ -91,7 +95,7 @@ impl MouseButtonFn {
             }
             (7, _) => Self::ReportRateSwitch,
             (9, _) => Self::ProfileSwitch,
-            (10, _) => Self::DpiLock,
+            (10, _) => Self::DpiLock(param),
             (11, 1) => Self::WheelUp,
             (11, 2) => Self::WheelDown,
             (12, _) => Self::TurnAround,
@@ -126,7 +130,7 @@ impl MouseButtonFn {
             }
             Self::ReportRateSwitch => (7, 0x0000),
             Self::ProfileSwitch => (9, 0x0000),
-            Self::DpiLock => (10, 0x0000),
+            Self::DpiLock(dpi) => (10, dpi),
             Self::WheelUp => (11, 0x0100),
             Self::WheelDown => (11, 0x0200),
             Self::TurnAround => (12, 0x0000),
@@ -289,6 +293,8 @@ pub struct MouseState {
     /// USB name of the receiver when connected through one (e.g. "ATK 8K Nano Dongle").
     pub receiver_name: String,
     pub product_name: String,
+    /// Body colour and picture of this exact model, when known.
+    pub look: Look,
     pub vid: u16,
     pub pid: u16,
     pub cid: u8,
@@ -321,6 +327,8 @@ pub struct MouseState {
     // Core settings
     pub report_rate_hz: u32,
     pub max_dpi_stages: u8,
+    /// How many DPI levels this model can store.
+    pub dpi_stage_limit: u8,
     pub current_dpi_stage: u8,
     pub dpis: [DpiStage; 8],
     pub lod: u8,
@@ -358,6 +366,8 @@ pub struct MouseState {
     pub bhop: BhopConfig,
     pub rolling_delay_supported: bool,
     pub rolling_delay: u8,
+    /// Lowest and highest scroll debounce this model accepts.
+    pub rolling_delay_range: (u8, u8),
     pub scroll_reverse_supported: bool,
     pub scroll_reverse: bool,
     pub center_point: SensorCenterPointConfig,
@@ -367,6 +377,8 @@ pub struct MouseState {
     // 6 buttons: Left, Right, Middle, Forward, Back, DPI
     pub buttons: [MouseButtonFn; 6],
     pub macros: [MouseMacro; 6],
+    /// Keys each button sends when it is a shortcut, as (type, code); empty when unknown.
+    pub shortcuts: [Vec<(u8, u16)>; 6],
 }
 
 impl Default for MouseState {
@@ -394,6 +406,7 @@ impl Default for MouseState {
             is_dongle: false,
             receiver_name: String::new(),
             product_name: "No Mouse Detected".into(),
+            look: Look::default(),
             vid: 0,
             pid: 0,
             cid: 0,
@@ -417,6 +430,7 @@ impl Default for MouseState {
             support_profiles: false,
             report_rate_hz: 1000,
             max_dpi_stages: 4,
+            dpi_stage_limit: 8,
             current_dpi_stage: 1,
             dpis: default_dpis,
             lod: 1,
@@ -447,6 +461,7 @@ impl Default for MouseState {
             bhop: BhopConfig::default(),
             rolling_delay_supported: false,
             rolling_delay: 0,
+            rolling_delay_range: (0, 20),
             scroll_reverse_supported: false,
             scroll_reverse: false,
             center_point: SensorCenterPointConfig::default(),
@@ -461,6 +476,7 @@ impl Default for MouseState {
                 MouseButtonFn::DpiCycle,
             ],
             macros: std::array::from_fn(|_| empty_macro.clone()),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -468,5 +484,21 @@ impl Default for MouseState {
 impl MouseState {
     pub fn has_feat(&self, bit: u32) -> bool {
         (self.features & bit) != 0
+    }
+
+    /// Whether this mouse has a button code for `func`. Asking it for anything else would
+    /// either be ignored or bind something different from what the UI says.
+    pub fn supports_button(&self, func: MouseButtonFn) -> bool {
+        use MouseButtonFn::*;
+        use MouseProtocol::*;
+        match (func, self.protocol) {
+            (DpiLock(_), Compx) => self.has_feat(feat::DPI_LOCK),
+            (DpiLock(_), p) => p == Holtek,
+            (ReportRateSwitch, p) => !matches!(p, BitMouse | Waizowl),
+            (Firepower { .. } | ScrollLeft | ScrollRight, p) => p != Waizowl,
+            // Need more than a button code, which only these two can store (see `set_button_shortcut`).
+            (Shortcut | Macro(..) | TurnAround | Custom(..), p) => !matches!(p, Holtek | Waizowl | HeChi),
+            _ => true,
+        }
     }
 }

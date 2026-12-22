@@ -29,7 +29,7 @@ pub enum Cmd {
 
 pub struct HeChiDriver {
     device: HidDevice,
-    /// Cached 30-byte MouseConfig block so single-field edits preserve all other bytes.
+    /// MouseConfig block as last read or written.
     cfg_raw: [u8; 30],
 }
 
@@ -114,12 +114,10 @@ impl HeChiDriver {
         if !st.online {
             return Ok(());
         }
-        if let Ok(cfg) = self.send_cmd(Cmd::GetMouseConfig, &[]) {
-            self.cfg_raw.copy_from_slice(&cfg[3..33]);
-            self.parse_cfg(st);
-        }
-        let _ = self.read_dpi_values(st);
-        Ok(())
+        let cfg = self.send_cmd(Cmd::GetMouseConfig, &[])?;
+        self.cfg_raw.copy_from_slice(&cfg[3..33]);
+        self.parse_cfg(st);
+        self.read_dpi_values(st)
     }
 
     pub fn refresh_all(&mut self, st: &mut MouseState) -> Result<(), String> {
@@ -178,8 +176,16 @@ impl HeChiDriver {
         st.sleep_time_secs = (c[25] as u16) * 10;
     }
 
-    fn write_cfg(&self) -> Result<(), String> {
-        self.send_cmd(Cmd::SetMouseConfig, &self.cfg_raw)?;
+    /// Change single bytes of the config block. The mouse only takes the block as a whole, so
+    /// it is read again first: it may have changed on the mouse (DPI button), and writing a
+    /// block that was never read would wipe every other setting.
+    fn update_cfg(&mut self, change: impl FnOnce(&mut [u8; 30])) -> Result<(), String> {
+        let cfg = self.send_cmd(Cmd::GetMouseConfig, &[])?;
+        let mut next = [0u8; 30];
+        next.copy_from_slice(&cfg[3..33]);
+        change(&mut next);
+        self.send_cmd(Cmd::SetMouseConfig, &next)?;
+        self.cfg_raw = next;
         Ok(())
     }
 
@@ -214,26 +220,27 @@ impl HeChiDriver {
     pub fn set_report_rate(&mut self, hz: u32, st: &mut MouseState) -> Result<(), String> {
         let clamped = hz.min(st.max_report_rate).max(125);
         let raw = encode_hechi_rate(clamped);
-        self.cfg_raw[0] = raw;
-        self.cfg_raw[1] = raw;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[..2].fill(raw))?;
         st.report_rate_hz = clamped;
         Ok(())
     }
 
     pub fn set_current_dpi_stage(&mut self, stage: u8, st: &mut MouseState) -> Result<(), String> {
         let s = stage.min(st.max_dpi_stages.saturating_sub(1));
-        self.cfg_raw[3] = s;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[3] = s)?;
         st.current_dpi_stage = s;
         Ok(())
     }
 
     pub fn set_max_dpi_stages(&mut self, count: u8, st: &mut MouseState) -> Result<(), String> {
         let n = count.clamp(1, 8);
-        self.cfg_raw[2] = n;
-        self.write_cfg()?;
+        // Never leave the mouse on a level that no longer exists.
+        self.update_cfg(|c| {
+            c[2] = n;
+            c[3] = c[3].min(n - 1);
+        })?;
         st.max_dpi_stages = n;
+        st.current_dpi_stage = self.cfg_raw[3];
         Ok(())
     }
 
@@ -251,59 +258,51 @@ impl HeChiDriver {
     }
 
     pub fn set_lod(&mut self, lod: u8, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[6] = lod;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[6] = lod)?;
         st.lod = lod;
         Ok(())
     }
 
     pub fn set_debounce(&mut self, ms: u8, st: &mut MouseState) -> Result<(), String> {
         let v = ms.min(30);
-        self.cfg_raw[7] = v;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[7] = v)?;
         st.debounce_ms = v;
         Ok(())
     }
 
     pub fn set_motion_sync(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[8] = on as u8;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[8] = on as u8)?;
         st.motion_sync = on;
         Ok(())
     }
 
     pub fn set_angle_snapping(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[10] = on as u8;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[10] = on as u8)?;
         st.angle_snapping = on;
         Ok(())
     }
 
     pub fn set_ripple_control(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[11] = on as u8;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[11] = on as u8)?;
         st.ripple_control = on;
         Ok(())
     }
 
     pub fn set_sensor_mode(&mut self, mode: u8, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[15] = mode.min(2);
-        self.write_cfg()?;
+        self.update_cfg(|c| c[15] = mode.min(2))?;
         st.sensor_mode = mode.min(2);
         Ok(())
     }
 
     pub fn set_long_range_mode(&mut self, on: bool, st: &mut MouseState) -> Result<(), String> {
-        self.cfg_raw[16] = on as u8;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[16] = on as u8)?;
         st.long_range_mode = on;
         Ok(())
     }
 
     pub fn set_sleep_time_secs(&mut self, secs: u16, st: &mut MouseState) -> Result<(), String> {
         let raw = (secs / 10).clamp(1, 255) as u8;
-        self.cfg_raw[25] = raw;
-        self.write_cfg()?;
+        self.update_cfg(|c| c[25] = raw)?;
         st.sleep_time_raw = raw;
         st.sleep_time_secs = (raw as u16) * 10;
         Ok(())
@@ -324,22 +323,19 @@ impl HeChiDriver {
 
     pub fn set_button(&mut self, ui_index: usize, func: MouseButtonFn, st: &mut MouseState) -> Result<(), String> {
         if ui_index >= 6 { return Err("Invalid button index".into()); }
-        st.buttons[ui_index] = func;
+        if !st.supports_button(func) { return Err("This mouse has no such button function".into()); }
+        // All six buttons are written at once. Start from what the mouse has now, so functions
+        // GearLite doesn't know stay as they are.
+        // HeChi order: left(0), center(1), right(2), side1/back(3), side2/fwd(4), bottom(5)
+        let btns = self.send_cmd(Cmd::GetButtonInfo, &[])?;
         let mut payload = [0u8; 18];
-        // Write all 6 buttons in HeChi order: left(0), center(1), right(2), side1/back(3), side2/fwd(4), bottom(5)
-        let ui_for_hc = [0usize, 2, 1, 4, 3, 5];
-        for (hc_i, &ui_i) in ui_for_hc.iter().enumerate() {
-            let o = hc_i * 3;
-            if st.buttons[ui_i] == MouseButtonFn::Disable {
-                payload[o] = 255;
-            } else {
-                let (t, p) = st.buttons[ui_i].to_compx_raw();
-                payload[o] = t;
-                payload[o + 1] = (p >> 8) as u8;
-                payload[o + 2] = (p & 0xFF) as u8;
-            }
-        }
+        payload.copy_from_slice(&btns[3..21]);
+        let o = [0usize, 2, 1, 4, 3, 5][ui_index] * 3;
+        let (class, param) = if func == MouseButtonFn::Disable { (255, 0) } else { func.to_compx_raw() };
+        payload[o] = class;
+        payload[o + 1..o + 3].copy_from_slice(&param.to_be_bytes());
         self.send_cmd(Cmd::SetButtonInfo, &payload)?;
+        st.buttons[ui_index] = func;
         Ok(())
     }
 

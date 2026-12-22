@@ -8,12 +8,15 @@
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::keyboard::keycodes::KEY_DEFS;
+use crate::mouse::catalog::feat;
+use crate::mouse::vgn;
 use crate::mouse::{
     MacroRepeatMode, MouseButtonFn, MouseMacro, MouseMacroStep, MouseState, VgnMouseDriver,
 };
 
 use super::i18n::tr;
 use super::keyboard_view::basic_key_name;
+use super::picture::{self, Pictures};
 use super::widgets::{self as w, Feedback, Icon, ListItem, SliderSpec, Tone, pal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -28,7 +31,51 @@ pub enum MouseTab {
 #[derive(Clone, Copy)]
 enum Choice {
     Func(MouseButtonFn),
-    Shortcut(usize),
+    Shortcut(Combo),
+}
+
+/// Keys of a shortcut, modifiers first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Combo {
+    keys: [(u8, u16); 3],
+    len: usize,
+}
+
+impl Combo {
+    fn new(from: &[(u8, u16)]) -> Self {
+        let len = from.len().min(3);
+        let mut keys = [(0, 0); 3];
+        keys[..len].copy_from_slice(&from[..len]);
+        Self { keys, len }
+    }
+
+    fn keys(&self) -> &[(u8, u16)] {
+        &self.keys[..self.len]
+    }
+}
+
+/// "Custom shortcut" dialog: up to two modifiers (as in VHUB) and one key.
+struct ComboDraft {
+    button: usize,
+    mods: Vec<u16>,
+    key: u16,
+}
+
+impl ComboDraft {
+    fn new(button: usize, current: &[(u8, u16)]) -> Self {
+        let is_mod = |c: u16| (0xE0..=0xE7).contains(&c);
+        let codes = || current.iter().filter(|k| k.0 == 1).map(|k| k.1);
+        Self {
+            button,
+            mods: codes().filter(|&c| is_mod(c)).take(2).collect(),
+            key: codes().find(|&c| !is_mod(c)).unwrap_or(0x04),
+        }
+    }
+
+    fn combo(&self) -> Combo {
+        let keys: Vec<_> = self.mods.iter().chain([&self.key]).map(|&c| (1u8, c)).collect();
+        Combo::new(&keys)
+    }
 }
 
 enum Confirm {
@@ -65,9 +112,11 @@ pub struct MouseUiState {
     dpi_edit: Option<(usize, u32, u32)>,
     /// Same for the other sliders, keyed by name.
     pending: Option<(&'static str, i32)>,
-    /// Which preset shortcut we wrote to each button this session (the mouse can't tell us).
-    shortcut_applied: [Option<usize>; 6],
     draft: Option<MacroDraft>,
+    combo: Option<ComboDraft>,
+    pub pictures: Pictures,
+    /// Name of a plugged-in mouse GearLite recognises but can't talk to.
+    pub unsupported: Option<&'static str>,
     confirm: Option<Confirm>,
     show_device: bool,
     /// Button under the pointer in the Buttons list (last frame), lit up on the drawing.
@@ -82,8 +131,10 @@ impl Default for MouseUiState {
             split_xy: false,
             dpi_edit: None,
             pending: None,
-            shortcut_applied: [None; 6],
             draft: None,
+            combo: None,
+            pictures: Pictures::default(),
+            unsupported: None,
             confirm: None,
             show_device: false,
             list_hover: None,
@@ -98,10 +149,15 @@ impl MouseUiState {
         self.split_xy = st.dpis[..n].iter().any(|d| d.x != d.y);
         self.dpi_edit = None;
         self.pending = None;
-        self.shortcut_applied = [None; 6];
         self.draft = None;
+        self.combo = None;
         self.confirm = None;
         self.show_device = false;
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn open_shortcut_editor(&mut self, button: usize, keys: &[(u8, u16)]) {
+        self.combo = Some(ComboDraft::new(button, keys));
     }
 
     #[cfg(debug_assertions)]
@@ -113,6 +169,7 @@ impl MouseUiState {
     #[cfg(debug_assertions)]
     pub fn close_dialogs(&mut self) {
         self.draft = None;
+        self.combo = None;
         self.show_device = false;
     }
 
@@ -194,7 +251,8 @@ fn fn_label(f: MouseButtonFn) -> String {
         DpiCycle => tr("Next DPI level", "Đổi mức DPI").into(),
         DpiPlus => tr("DPI up", "Tăng DPI").into(),
         DpiMinus => tr("DPI down", "Giảm DPI").into(),
-        DpiLock => tr("DPI lock (sniper)", "Khoá DPI (ngắm bắn)").into(),
+        DpiLock(0) => tr("DPI lock (sniper)", "Khoá DPI (ngắm bắn)").into(),
+        DpiLock(v) => tr("{v} DPI while held", "Giữ = {v} DPI").replace("{v}", &v.to_string()),
         WheelUp => tr("Scroll up", "Cuộn lên").into(),
         WheelDown => tr("Scroll down", "Cuộn xuống").into(),
         ScrollLeft => tr("Tilt left", "Cuộn ngang trái").into(),
@@ -326,6 +384,18 @@ pub fn show(
     if !d.state.connected {
         if scanning {
             w::scanning_state(ui);
+        } else if let Some(name) = s.unsupported {
+            *on_scan |= w::empty_state(
+                ui,
+                Icon::Mouse,
+                &tr("{m} isn't supported yet", "Chưa hỗ trợ {m}").replace("{m}", name),
+                tr(
+                    "GearLite sees this mouse, but it uses a protocol GearLite doesn't know yet, so nothing was sent to it. Please use VGN VHUB for this one.",
+                    "GearLite nhận ra chuột này, nhưng nó dùng giao thức GearLite chưa biết nên không gửi gì tới chuột. Hãy dùng VGN VHUB cho chuột này.",
+                ),
+                &[],
+                Some(tr("Scan for devices", "Quét lại thiết bị")),
+            );
         } else if w::empty_state(
             ui,
             Icon::Mouse,
@@ -356,13 +426,30 @@ pub fn show(
         chips.push(w::Chip::dot(pal::WARN, tr("Asleep", "Đang ngủ")));
     }
     let mut reload = false;
-    w::device_header(ui, Icon::Mouse, &st.product_name, &chips, |ui| {
+    let picture = s.pictures.get(ui.ctx(), &st);
+    let photo = picture.as_ref().map(|p| &p.1);
+    let mut open_info = false;
+    let art = |ui: &mut Ui| {
+        const H: f32 = 78.0;
+        let (rect, r) = ui.allocate_exact_size(vec2((H * picture::ASPECT).ceil() + 8.0, H), Sense::click());
+        if ui.is_rect_visible(rect) {
+            picture::paint(ui.painter(), rect, st.look, photo, if st.online { 1.0 } else { 0.55 });
+        }
+        open_info = r
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr("About this mouse", "Thông tin chuột"))
+            .clicked();
+    };
+    w::device_header_with(ui, art, &st.product_name, &chips, |ui| {
         if w::icon_button(ui, Icon::Gear, tr("Device info, pairing & factory reset", "Thông tin thiết bị, ghép đôi & khôi phục")).clicked() {
             s.show_device = true;
         }
         reload = w::icon_button(ui, Icon::Refresh, tr("Read every setting from the mouse again", "Đọc lại toàn bộ cài đặt từ chuột"))
             .clicked();
     });
+    if open_info {
+        s.show_device = true;
+    }
     if reload {
         let r = d.refresh_all();
         s.on_reload(&d.state);
@@ -393,6 +480,13 @@ pub fn show(
                 }
             }
         });
+        // The mouse itself, dimmed until it wakes up.
+        let h = (ui.available_height() - 24.0).clamp(0.0, 300.0);
+        if h >= 120.0 {
+            ui.add_space(12.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+            picture::paint(ui.painter(), rect, st.look, photo, 0.35);
+        }
         device_dialog(ui.ctx(), d, s, fb);
         handle_confirm(ui.ctx(), d, s, fb);
         return;
@@ -434,6 +528,7 @@ pub fn show(
     });
 
     macro_dialog(ui.ctx(), d, s, fb);
+    combo_dialog(ui.ctx(), d, s, fb);
     device_dialog(ui.ctx(), d, s, fb);
     handle_confirm(ui.ctx(), d, s, fb);
 }
@@ -476,7 +571,7 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
                         });
                     }
                 }
-                if count < 8 && add_card(ui, tr("Add a level", "Thêm mức")).clicked() {
+                if count < st.dpi_stage_limit as usize && add_card(ui, tr("Add a level", "Thêm mức")).clicked() {
                     fb.report(d.set_max_dpi_stages(count as u8 + 1), || {
                         tr("Added level {n}.", "Đã thêm mức {n}.").replace("{n}", &(count + 1).to_string())
                     });
@@ -775,42 +870,60 @@ fn dpi_editor(
 // Buttons & macros
 // ---------------------------------------------------------------------------------------
 
-fn button_summary(st: &MouseState, s: &MouseUiState, i: usize) -> String {
-    match (st.buttons[i], s.shortcut_applied[i]) {
-        (MouseButtonFn::Shortcut, Some(k)) => tr(SHORTCUTS[k].0, SHORTCUTS[k].1).into(),
-        (MouseButtonFn::Macro(_, _), _) if !st.macros[i].name.is_empty() => format!("Macro: {}", st.macros[i].name),
-        (f, _) => fn_label(f),
+/// "Copy (Ctrl+C)" for the presets, "Ctrl + Shift + T" for anything else.
+fn shortcut_name(keys: &[(u8, u16)]) -> String {
+    if let Some(&(en, vi, _)) = SHORTCUTS.iter().find(|s| s.2 == keys) {
+        return tr(en, vi).into();
+    }
+    let name = |&(key_type, code): &(u8, u16)| match (key_type, code) {
+        (1, 0xE0) => "Ctrl".into(),
+        (1, 0xE1) => "Shift".into(),
+        (1, 0xE2) => "Alt".into(),
+        (1, 0xE3) => "Win".into(),
+        _ => step_key_name(&MouseMacroStep { is_up: false, key_type, code, delay_ms: 0 }),
+    };
+    keys.iter().map(name).collect::<Vec<_>>().join(" + ")
+}
+
+fn button_summary(st: &MouseState, i: usize) -> String {
+    match st.buttons[i] {
+        MouseButtonFn::Shortcut if !st.shortcuts[i].is_empty() => shortcut_name(&st.shortcuts[i]),
+        MouseButtonFn::Macro(_, _) if !st.macros[i].name.is_empty() => format!("Macro: {}", st.macros[i].name),
+        f => fn_label(f),
     }
 }
 
 fn buttons_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback) {
     let st = d.state.clone();
     ui.horizontal_top(|ui| {
-        let left_w = (ui.available_width() * 0.5).clamp(360.0, 440.0);
+        let left_w = (ui.available_width() * 0.54).clamp(368.0, 440.0);
         ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(left_w);
             w::section_head(
                 ui,
                 tr("Buttons", "Các nút"),
                 Some(tr(
-                    "Click a button on the drawing or in the list, then pick what it does on the right.",
+                    "Click a button on the picture or in the list, then pick what it does on the right.",
                     "Bấm một nút trên hình hoặc trong danh sách, rồi chọn chức năng ở bên phải.",
                 )),
             );
             w::card(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     const LIST_H: f32 = 6.0 * 52.0 + 5.0 * 2.0;
-                    ui.add_space(4.0);
+                    // The picture takes what the names in the list leave over.
+                    const LIST_W: f32 = 186.0;
+                    let h = ((ui.available_width() - LIST_W - 12.0 - DIAGRAM_LEFT) / picture::ASPECT).clamp(190.0, 290.0);
+                    let size = vec2((h * picture::ASPECT).floor() + DIAGRAM_LEFT, h);
                     ui.vertical(|ui| {
-                        ui.add_space(((LIST_H - DIAGRAM.y) * 0.5).max(0.0));
-                        mouse_diagram(ui, &st, s);
+                        ui.add_space(((LIST_H - h) * 0.5).max(0.0));
+                        mouse_diagram(ui, size, &st, s);
                     });
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let mut hovered = None;
                         for i in 0..6 {
-                            let sub = button_summary(&st, s, i);
+                            let sub = button_summary(&st, i);
                             let item = ListItem {
                                 number: Some(i as u8 + 1),
                                 subtitle: Some(&sub),
@@ -839,188 +952,118 @@ fn buttons_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &m
 // Mouse drawing (Buttons tab)
 // ---------------------------------------------------------------------------------------
 
-/// Size of the drawing.
-const DIAGRAM: egui::Vec2 = egui::Vec2::new(142.0, 280.0);
+/// Room on the left of the picture for the numbers of the side buttons.
+const DIAGRAM_LEFT: f32 = 13.0;
 
-/// Top view of a generic mouse with its six buttons as click targets, numbered like the list
-/// beside it, the way ATK HUB, G HUB and Synapse show buttons on a picture of the device.
-struct MouseShape {
-    body: Vec<Pos2>,
-    left: Vec<Pos2>,
-    right: Vec<Pos2>,
-    wheel: Rect,
-    dpi: Rect,
-    side_front: Rect,
-    side_back: Rect,
+/// Top view of the mouse with its six buttons as click targets, numbered like the list beside
+/// it, the way ATK HUB, G HUB and Synapse show buttons on a picture of the device. VHUB's
+/// photos and GearLite's drawing share the same framing, so one set of positions fits both.
+struct ButtonMap {
+    drawing: picture::Drawing,
+    /// The DPI button is on the bottom of the mouse, so it can't be pointed at from above.
+    dpi_below: bool,
 }
 
-impl MouseShape {
-    fn new(rect: Rect) -> Self {
-        let (rx, ry) = (57.0_f32, 128.0_f32);
-        let cx = rect.right() - 4.0 - rx; // room on the left for the side buttons' numbers
-        let cy = rect.center().y;
-        // A slightly boxy egg, narrower at the front (top).
-        let body: Vec<Pos2> = (0..72)
-            .map(|i| {
-                let t = i as f32 / 72.0 * std::f32::consts::TAU;
-                let (sx, cyy) = (t.sin(), t.cos());
-                let fx = sx.signum() * sx.abs().powf(0.85);
-                let fy = cyy.signum() * cyy.abs().powf(0.95);
-                let taper = 0.90 - 0.10 * cyy;
-                pos2(cx + rx * fx * taper, cy - ry * fy)
-            })
-            .collect();
-        let split_y = cy - ry * 0.12; // where the two main buttons end
-        let channel = 9.0; // half width of the groove the wheel sits in
-        let front = clip_poly(&body, |p| p.y - (split_y - 1.5));
-        let left = clip_poly(&front, |p| p.x - (cx - channel));
-        let right = clip_poly(&front, |p| (cx + channel) - p.x);
-        let wheel = Rect::from_center_size(pos2(cx, cy - ry * 0.62), vec2(14.0, 36.0));
-        let dpi = Rect::from_center_size(pos2(cx, cy - ry * 0.30), vec2(12.0, 16.0));
-        // Side buttons sit on the left flank, half over the edge so they read as raised.
-        let side = |y: f32| Rect::from_center_size(pos2(left_edge_x(&body, cx, y) + 1.5, y), vec2(9.0, 34.0));
-        Self {
-            side_front: side(cy - ry * 0.17),
-            side_back: side(cy + ry * 0.15),
-            body,
-            left,
-            right,
-            wheel,
-            dpi,
-        }
+impl ButtonMap {
+    fn new(area: Rect, dpi_below: bool) -> Self {
+        Self { drawing: picture::Drawing::new(Self::picture_rect(area)), dpi_below }
+    }
+
+    fn picture_rect(area: Rect) -> Rect {
+        Rect::from_min_max(pos2(area.right() - area.height() * picture::ASPECT, area.top()), area.max)
     }
 
     /// Where the number of button `i` sits.
     fn anchor(&self, i: usize) -> Pos2 {
+        let d = &self.drawing;
         match i {
-            0 => centroid(&self.left) + vec2(-3.0, -8.0),
-            1 => centroid(&self.right) + vec2(3.0, -8.0),
-            2 => self.wheel.center(),
-            3 => self.side_front.center() - vec2(20.0, 0.0),
-            4 => self.side_back.center() - vec2(20.0, 0.0),
-            _ => self.dpi.center(),
+            0 => d.at(-0.125, 0.27),
+            1 => d.at(0.125, 0.27),
+            2 => d.wheel().center(),
+            3 => d.side(true).center() - vec2(17.0, 0.0),
+            4 => d.side(false).center() - vec2(17.0, 0.0),
+            _ if self.dpi_below => d.at(0.0, 0.63),
+            _ => d.dpi().center(),
         }
     }
 
     fn hit(&self, p: Pos2) -> Option<usize> {
-        let side_hit = |r: Rect| r.expand(5.0).contains(p) || (p - (r.center() - vec2(20.0, 0.0))).length() < 11.0;
-        if side_hit(self.side_front) {
+        let d = &self.drawing;
+        let near = |i: usize, r: f32| (p - self.anchor(i)).length() < r;
+        if near(3, 11.0) || d.side(true).expand(5.0).contains(p) {
             Some(3)
-        } else if side_hit(self.side_back) {
+        } else if near(4, 11.0) || d.side(false).expand(5.0).contains(p) {
             Some(4)
-        } else if self.wheel.expand(3.0).contains(p) {
+        } else if d.wheel().expand(3.0).contains(p) {
             Some(2)
-        } else if self.dpi.expand(3.0).contains(p) {
+        } else if near(5, 12.0) || (!self.dpi_below && d.dpi().expand(3.0).contains(p)) {
             Some(5)
-        } else if inside_convex(&self.left, p) {
-            Some(0)
-        } else if inside_convex(&self.right, p) {
-            Some(1)
         } else {
-            None
+            d.main_button_at(p)
         }
     }
 }
 
-/// Keep the part of a convex polygon where `f(p) <= 0` (Sutherland–Hodgman, one edge).
-fn clip_poly(poly: &[Pos2], f: impl Fn(Pos2) -> f32) -> Vec<Pos2> {
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        let (fa, fb) = (f(a), f(b));
-        if fa <= 0.0 {
-            out.push(a);
-        }
-        if (fa <= 0.0) != (fb <= 0.0) {
-            out.push(a + (b - a) * (fa / (fa - fb)));
-        }
-    }
-    out
-}
-
-fn centroid(poly: &[Pos2]) -> Pos2 {
-    let n = poly.len().max(1) as f32;
-    let (sx, sy) = poly.iter().fold((0.0, 0.0), |(x, y), p| (x + p.x, y + p.y));
-    pos2(sx / n, sy / n)
-}
-
-fn inside_convex(poly: &[Pos2], p: Pos2) -> bool {
-    if poly.len() < 3 {
-        return false;
-    }
-    let mut sign = 0.0_f32;
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        let c = (b - a).x * (p - a).y - (b - a).y * (p - a).x;
-        if c.abs() < 1e-3 {
-            continue;
-        }
-        if sign == 0.0 {
-            sign = c.signum();
-        } else if c.signum() != sign {
-            return false;
-        }
-    }
-    true
-}
-
-/// x of the left side of the outline at height `y`.
-fn left_edge_x(body: &[Pos2], cx: f32, y: f32) -> f32 {
-    for i in 0..body.len() {
-        let (a, b) = (body[i], body[(i + 1) % body.len()]);
-        if a.x < cx && b.x < cx && (a.y - y) * (b.y - y) <= 0.0 && (a.y - b.y).abs() > 1e-3 {
-            return a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y));
-        }
-    }
-    cx
-}
-
-fn mouse_diagram(ui: &mut Ui, st: &MouseState, s: &mut MouseUiState) {
-    let (rect, resp) = ui.allocate_exact_size(DIAGRAM, Sense::click());
-    let shape = MouseShape::new(rect);
-    let hover = resp.hover_pos().and_then(|p| shape.hit(p));
+fn mouse_diagram(ui: &mut Ui, size: egui::Vec2, st: &MouseState, s: &mut MouseUiState) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    // A VGN mouse: the ones GearLite has a table for all carry the DPI button underneath.
+    let dpi_below = !st.look.photo.is_empty() || vgn::lookup(st.vid, st.pid, st.cid, st.mid).is_some();
+    let map = ButtonMap::new(rect, dpi_below);
+    let hover = resp.hover_pos().and_then(|p| map.hit(p));
     if let (true, Some(i)) = (resp.clicked(), hover) {
         s.selected_button = i;
     }
     let lit = hover.or(s.list_hover);
+    // The user's own picture can show the mouse from any side: numbers would point nowhere.
+    let photo = s.pictures.get(ui.ctx(), st).filter(|p| p.0 == picture::Source::Vhub).map(|p| p.1);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let outline = Color32::from_rgb(66, 70, 79);
-        let look = |i: usize| -> (Color32, Stroke) {
-            if s.selected_button == i {
-                (Color32::from_rgb(33, 56, 98), Stroke::new(1.5_f32, pal::ACCENT))
-            } else if lit == Some(i) {
-                (Color32::from_rgb(56, 60, 69), Stroke::new(1.0_f32, Color32::from_rgb(112, 117, 128)))
-            } else {
-                (Color32::from_rgb(41, 44, 50), Stroke::new(1.0_f32, outline))
-            }
-        };
-        // Soft shadow under the body, then the body itself.
-        let shadow: Vec<Pos2> = shape.body.iter().map(|p| *p + vec2(0.0, 4.0)).collect();
-        p.add(egui::Shape::convex_polygon(shadow, Color32::from_black_alpha(70), Stroke::NONE));
-        p.add(egui::Shape::convex_polygon(shape.body.clone(), Color32::from_rgb(31, 33, 38), Stroke::new(1.2_f32, outline)));
-        for (i, r) in [(3, shape.side_front), (4, shape.side_back)] {
-            let (fill, stroke) = look(i);
-            p.rect(r, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
-        }
-        for (i, poly) in [(0, &shape.left), (1, &shape.right)] {
-            let (fill, stroke) = look(i);
-            p.add(egui::Shape::convex_polygon(poly.clone(), fill, stroke));
-        }
-        p.rect_filled(shape.wheel.expand2(vec2(2.5, 3.0)), CornerRadius::same(8), pal::WELL);
-        let (fill, stroke) = look(2);
-        p.rect(shape.wheel, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
-        let (fill, stroke) = look(5);
-        p.rect(shape.dpi, CornerRadius::same(3), fill, stroke, StrokeKind::Inside);
+        picture::paint(p, ButtonMap::picture_rect(rect), st.look, photo.as_ref(), 1.0);
+        let d = &map.drawing;
         for i in 0..6 {
-            w::number_badge(p, shape.anchor(i), i as u8 + 1, s.selected_button == i, lit == Some(i));
+            let selected = s.selected_button == i;
+            let hot = lit == Some(i);
+            if selected || hot {
+                let color = if selected { pal::ACCENT.gamma_multiply(0.42) } else { Color32::from_white_alpha(38) };
+                let stroke = Stroke::new(1.5_f32, if selected { pal::ACCENT } else { Color32::from_white_alpha(150) });
+                let outline = |r: Rect| {
+                    p.rect(r.expand(1.5), CornerRadius::same(5), color, stroke, StrokeKind::Outside);
+                };
+                match i {
+                    0 | 1 => d.tint_button(p, i, color),
+                    2 => outline(d.wheel()),
+                    3 | 4 => outline(d.side(i == 3)),
+                    _ if !map.dpi_below => outline(d.dpi()),
+                    _ => {}
+                }
+            }
+        }
+        if map.dpi_below {
+            let text = tr("Underneath", "Mặt dưới").to_owned();
+            let g = p.layout_no_wrap(text, FontId::new(11.5, w::display_family()), pal::TEXT);
+            let c = map.anchor(5);
+            let pill = Rect::from_min_size(pos2(c.x - 14.0, c.y - 12.0), vec2(g.size().x + 36.0, 24.0)).translate(vec2(-g.size().x * 0.5, 0.0));
+            let stroke = if s.selected_button == 5 { pal::ACCENT } else { Color32::from_white_alpha(40) };
+            p.rect(pill, CornerRadius::same(12), Color32::from_black_alpha(205), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+            p.galley(pos2(pill.left() + 27.0, pill.center().y - g.size().y * 0.5), g, pal::TEXT);
+            w::number_badge(p, pos2(pill.left() + 13.0, c.y), 6, s.selected_button == 5, lit == Some(5));
+        } else {
+            w::number_badge(p, map.anchor(5), 6, s.selected_button == 5, lit == Some(5));
+        }
+        for i in 0..5 {
+            w::number_badge(p, map.anchor(i), i as u8 + 1, s.selected_button == i, lit == Some(i));
         }
     }
     if let Some(i) = hover {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let text = format!("{} — {}", button_name(i), button_summary(st, s, i));
+        let text = format!("{} — {}", button_name(i), button_summary(st, i));
         resp.on_hover_ui(move |ui| w::tip_text(ui, &text));
     }
+}
+
+/// Keys a mouse can send: real HID usages, not the QMK-only codes in the same table.
+fn is_hid_key(code: u16) -> bool {
+    matches!(code, 0x04..=0xA4 | 0xE0..=0xE7)
 }
 
 /// Small label over a group of tiles in the function picker.
@@ -1059,60 +1102,85 @@ fn function_picker(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb
                 let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                 w::number_badge(ui.painter(), r.center(), i as u8 + 1, true, false);
                 ui.label(w::strong(button_name(i), 15.0));
-                ui.label(w::muted(format!("·  {}", button_summary(st, s, i))));
+                // Cut when long: a wider line would push the whole column out of the window.
+                ui.add(egui::Label::new(w::muted(format!("·  {}", button_summary(st, i)))).truncate());
             });
             ui.add_space(4.0);
             let y = ui.cursor().top();
             ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, pal::LINE));
             ui.add_space(10.0);
             chip_group(ui, tr("Mouse", "Chuột"), &[LeftClick, RightClick, MiddleClick, Back, Forward], cur, &mut choice);
-            chip_group(ui, tr("Scroll & fire", "Cuộn & liên thanh"), &[WheelUp, WheelDown, ScrollLeft, ScrollRight, Firepower { interval_ms: 50, count: 3 }], cur, &mut choice);
-            chip_group(ui, "DPI", &[DpiCycle, DpiPlus, DpiMinus, DpiLock], cur, &mut choice);
-
-            group_label(ui, tr("Shortcuts", "Phím tắt"));
-            let items: Vec<(String, bool)> = SHORTCUTS
-                .iter()
-                .enumerate()
-                .map(|(k, &(en, vi, _))| (tr(en, vi).to_string(), cur == Shortcut && s.shortcut_applied[i] == Some(k)))
-                .collect();
-            if let Some(k) = w::tile_grid(ui, &items, TILE_MIN_W) {
-                if !items[k].1 {
-                    choice = Some(Choice::Shortcut(k));
+            let mut scroll = vec![WheelUp, WheelDown, ScrollLeft, ScrollRight, Firepower { interval_ms: 50, count: 3 }];
+            scroll.retain(|&f| st.supports_button(f));
+            chip_group(ui, tr("Scroll & fire", "Cuộn & liên thanh"), &scroll, cur, &mut choice);
+            let mut dpi = vec![DpiCycle, DpiPlus, DpiMinus];
+            if st.has_feat(feat::DPI_LOCK) {
+                // Only on the DPI button, like VHUB: untested on the others.
+                if i == 5 {
+                    dpi.extend([400, 800, 1600, 3200].map(DpiLock));
                 }
+            } else {
+                dpi.extend(Some(DpiLock(0)).filter(|&f| st.supports_button(f)));
             }
-            if cur == Shortcut && s.shortcut_applied[i].is_none() {
-                ui.label(w::small_muted(tr(
-                    "Currently sends a shortcut set earlier.",
-                    "Đang gửi một phím tắt đã cài từ trước.",
-                )));
+            if matches!(cur, DpiLock(_)) && !dpi.contains(&cur) {
+                dpi.push(cur);
             }
-            ui.add_space(10.0);
+            chip_group(ui, "DPI", &dpi, cur, &mut choice);
 
-            let mut other = vec![ReportRateSwitch];
+            if d.supports_shortcuts() {
+                group_label(ui, tr("Shortcuts", "Phím tắt"));
+                let now = if cur == Shortcut { st.shortcuts[i].as_slice() } else { &[] };
+                let mut items: Vec<(String, bool)> =
+                    SHORTCUTS.iter().map(|&(en, vi, keys)| (tr(en, vi).to_string(), now == keys)).collect();
+                let custom = !now.is_empty() && !items.iter().any(|t| t.1);
+                items.push((
+                    if custom { format!("{}…", shortcut_name(now)) } else { tr("Another shortcut…", "Phím tắt khác…").into() },
+                    custom,
+                ));
+                match w::tile_grid(ui, &items, TILE_MIN_W) {
+                    Some(k) if k == SHORTCUTS.len() => s.combo = Some(ComboDraft::new(i, now)),
+                    Some(k) if !items[k].1 => choice = Some(Choice::Shortcut(Combo::new(SHORTCUTS[k].2))),
+                    _ => {}
+                }
+                if cur == Shortcut && now.is_empty() {
+                    ui.label(w::small_muted(tr(
+                        "Sends a shortcut GearLite can't read. Pick one above to replace it.",
+                        "Đang gửi một phím tắt GearLite không đọc được. Chọn một phím tắt ở trên để thay.",
+                    )));
+                }
+                ui.add_space(10.0);
+            }
+
+            let mut other = Vec::new();
+            if st.supports_button(ReportRateSwitch) {
+                other.push(ReportRateSwitch);
+            }
             if st.support_profiles {
                 other.push(ProfileSwitch);
             }
-            if st.turn_around.supported {
+            if st.turn_around.supported && st.supports_button(TurnAround) {
                 other.push(TurnAround);
             }
             other.push(Disable);
             chip_group(ui, tr("Other", "Khác"), &other, cur, &mut choice);
 
-            group_label(ui, "Macro");
-            let is_macro = matches!(cur, Macro(_, _));
-            let label = if !is_macro {
-                tr("Create a macro…", "Tạo macro…").to_string()
-            } else if st.macros[i].name.is_empty() {
-                format!("{} — {}", fn_label(cur), tr("edit…", "sửa…"))
-            } else {
-                format!("Macro “{}” — {}", st.macros[i].name, tr("edit…", "sửa…"))
-            };
-            let w_full = ui.available_width();
-            if w::choice_tile(ui, is_macro, &label, w_full)
-                .on_hover_text(tr("A macro presses several keys for you, one after another.", "Macro tự bấm lần lượt nhiều phím thay bạn."))
-                .clicked()
-            {
-                open_macro = true;
+            if d.supports_shortcuts() {
+                group_label(ui, "Macro");
+                let is_macro = matches!(cur, Macro(_, _));
+                let label = if !is_macro {
+                    tr("Create a macro…", "Tạo macro…").to_string()
+                } else if st.macros[i].name.is_empty() {
+                    format!("{} — {}", fn_label(cur), tr("edit…", "sửa…"))
+                } else {
+                    format!("Macro “{}” — {}", st.macros[i].name, tr("edit…", "sửa…"))
+                };
+                let w_full = ui.available_width();
+                if w::choice_tile(ui, is_macro, &label, w_full)
+                    .on_hover_text(tr("A macro presses several keys for you, one after another.", "Macro tự bấm lần lượt nhiều phím thay bạn."))
+                    .clicked()
+                {
+                    open_macro = true;
+                }
             }
             if let Custom(..) = cur {
                 ui.add_space(6.0);
@@ -1143,22 +1211,17 @@ fn apply_choice(d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback,
         s.confirm = Some(Confirm::DropLeftClick { button, choice });
         return;
     }
-    do_apply(d, s, fb, button, choice);
+    do_apply(d, fb, button, choice);
 }
 
-fn do_apply(d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback, button: usize, choice: Choice) {
+fn do_apply(d: &mut VgnMouseDriver, fb: &mut Feedback, button: usize, choice: Choice) {
     let saved = |what: String| format!("{}{} → {}", tr("Saved: ", "Đã lưu: "), button_name(button), what);
     match choice {
         Choice::Func(f) => {
-            if fb.report(d.set_button(button, f), || saved(fn_label(f))) {
-                s.shortcut_applied[button] = None;
-            }
+            fb.report(d.set_button(button, f), || saved(fn_label(f)));
         }
-        Choice::Shortcut(k) => {
-            let (en, vi, keys) = SHORTCUTS[k];
-            if fb.report(d.set_button_shortcut(button, keys), || saved(tr(en, vi).into())) {
-                s.shortcut_applied[button] = Some(k);
-            }
+        Choice::Shortcut(c) => {
+            fb.report(d.set_button_shortcut(button, c.keys()), || saved(shortcut_name(c.keys())));
         }
     }
 }
@@ -1307,6 +1370,55 @@ fn text_to_steps(text: &str, delay_ms: u16) -> (Vec<MouseMacroStep>, String) {
         }
     }
     (steps, skipped)
+}
+
+/// Build a key combination that isn't among the presets.
+fn combo_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut Feedback) {
+    let Some(dr) = s.combo.as_mut() else { return };
+    let (mut save, mut cancel) = (false, false);
+    let title = tr("Shortcut for “{b}”", "Phím tắt cho “{b}”").replace("{b}", button_name(dr.button));
+    let closed = w::dialog(ctx, "mouse_combo", &title, 460.0, |ui, part| {
+        if part == w::DialogPart::Footer {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                save = ui.add(w::primary_button(tr("Save to mouse", "Lưu vào chuột"))).clicked();
+                cancel = ui.add(egui::Button::new(tr("Cancel", "Huỷ")).min_size(vec2(0.0, 32.0))).clicked();
+            });
+            return;
+        }
+        w::setting_row(ui, tr("Hold", "Giữ"), Some(tr("Up to two.", "Tối đa hai phím.")), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (code, name) in [(0xE0u16, "Ctrl"), (0xE1, "Shift"), (0xE2, "Alt"), (0xE3, "Win")] {
+                let on = dr.mods.contains(&code);
+                let room = on || dr.mods.len() < 2;
+                if ui.add_enabled_ui(room, |ui| w::choice_chip(ui, on, name.to_string())).inner.clicked() {
+                    if on {
+                        dr.mods.retain(|&m| m != code);
+                    } else {
+                        dr.mods.push(code);
+                        dr.mods.sort_unstable();
+                    }
+                }
+            }
+        });
+        w::setting_row(ui, tr("And press", "Và bấm"), None, |ui| {
+            egui::ComboBox::from_id_salt("combo_key").selected_text(basic_key_name(dr.key)).height(320.0).show_ui(ui, |ui| {
+                for def in KEY_DEFS.iter().filter(|k| k.code < 0xE0 && is_hid_key(k.code)) {
+                    ui.selectable_value(&mut dr.key, def.code, def.name);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(w::strong(shortcut_name(dr.combo().keys()), 16.0));
+    });
+    if save {
+        let (button, combo) = (dr.button, dr.combo());
+        s.combo = None;
+        let st = d.state.clone();
+        apply_choice(d, s, fb, &st, button, Choice::Shortcut(combo));
+    } else if closed || cancel {
+        s.combo = None;
+    }
 }
 
 /// Macro editor in its own window, so the buttons page stays short.
@@ -1485,7 +1597,7 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
                 .selected_text(basic_key_name(dr.key))
                 .height(320.0)
                 .show_ui(ui, |ui| {
-                    for def in KEY_DEFS.iter().filter(|k| (0x04..=0xE7).contains(&k.code)) {
+                    for def in KEY_DEFS.iter().filter(|k| is_hid_key(k.code)) {
                         ui.selectable_value(&mut dr.key, def.code, def.name);
                     }
                 });
@@ -1505,13 +1617,11 @@ fn macro_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiStat
             }
             let r = d.write_macro_slot(button, &dr.mac);
             let name = dr.mac.name.clone();
-            if fb.report(r, || {
+            if !fb.report(r, || {
                 tr("Saved macro “{m}” to {b}.", "Đã lưu macro “{m}” cho {b}.")
                     .replace("{m}", &name)
                     .replace("{b}", button_name(button))
             }) {
-                s.shortcut_applied[button] = None;
-            } else {
                 s.draft = Some(dr);
             }
         }
@@ -1565,46 +1675,48 @@ fn sensor_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mu
 
     w::section(ui, tr("Tracking", "Theo dõi chuyển động"), None, |ui| {
         let title = tr("Lift-off distance", "Độ cao nhấc chuột (LOD)");
-        w::setting_row(
-            ui,
-            title,
-            Some(tr(
-                "The pointer stops moving once the mouse is lifted higher than this. Lower suits games where you lift and reposition often.",
-                "Khi nhấc chuột cao hơn mức này, con trỏ ngừng di chuyển. Mức thấp hợp với game phải nhấc chuột nhiều.",
-            )),
-            |ui| {
-                if st.sensor.is_ultimate_lod() {
-                    let cur_tenths = (st.lod.clamp(1, 11) as i32) + 6; // 1 -> 7 (0.7 mm) .. 11 -> 17 (1.7 mm)
-                    let mut v = match s.pending {
-                        Some((k, val)) if k == "lod_ult" => val,
-                        _ => cur_tenths,
-                    };
-                    let spec = SliderSpec {
-                        fmt: Some(|n| format!("{:.1} mm", n / 10.0)),
-                        parse: Some(|t| {
-                            let t = t.trim().trim_end_matches("mm").trim().replace(',', ".");
-                            t.parse::<f64>().ok().map(|mm| mm * 10.0)
-                        }),
-                        ..Default::default()
-                    };
-                    let r = w::slider(ui, &mut v, 7..=17, spec);
-                    if r.changed() {
-                        s.pending = Some(("lod_ult", v));
-                    }
-                    if w::commit_now(&r) {
-                        s.pending = None;
-                        if v != cur_tenths {
-                            let raw = (v - 6).clamp(1, 11) as u8;
-                            fb.report(d.set_lod(raw), || format!("{title}: {:.1} mm", v as f32 / 10.0));
+        if st.sensor.has_lod() {
+            w::setting_row(
+                ui,
+                title,
+                Some(tr(
+                    "The pointer stops moving once the mouse is lifted higher than this. Lower suits games where you lift and reposition often.",
+                    "Khi nhấc chuột cao hơn mức này, con trỏ ngừng di chuyển. Mức thấp hợp với game phải nhấc chuột nhiều.",
+                )),
+                |ui| {
+                    if st.sensor.is_ultimate_lod() {
+                        let cur_tenths = (st.lod.clamp(1, 11) as i32) + 6; // 1 -> 7 (0.7 mm) .. 11 -> 17 (1.7 mm)
+                        let mut v = match s.pending {
+                            Some((k, val)) if k == "lod_ult" => val,
+                            _ => cur_tenths,
+                        };
+                        let spec = SliderSpec {
+                            fmt: Some(|n| format!("{:.1} mm", n / 10.0)),
+                            parse: Some(|t| {
+                                let t = t.trim().trim_end_matches("mm").trim().replace(',', ".");
+                                t.parse::<f64>().ok().map(|mm| mm * 10.0)
+                            }),
+                            ..Default::default()
+                        };
+                        let r = w::slider(ui, &mut v, 7..=17, spec);
+                        if r.changed() {
+                            s.pending = Some(("lod_ult", v));
                         }
+                        if w::commit_now(&r) {
+                            s.pending = None;
+                            if v != cur_tenths {
+                                let raw = (v - 6).clamp(1, 11) as u8;
+                                fb.report(d.set_lod(raw), || format!("{title}: {:.1} mm", v as f32 / 10.0));
+                            }
+                        }
+                    } else if let Some(v) = w::segmented(ui, Some(st.lod), st.sensor.lod_options()) {
+                        let label = st.sensor.lod_options().iter().find(|o| o.0 == v).map(|o| o.1).unwrap_or("");
+                        fb.report(d.set_lod(v), || format!("{title}: {label}"));
                     }
-                } else if let Some(v) = w::segmented(ui, Some(st.lod), st.sensor.lod_options()) {
-                    let label = st.sensor.lod_options().iter().find(|o| o.0 == v).map(|o| o.1).unwrap_or("");
-                    fb.report(d.set_lod(v), || format!("{title}: {label}"));
-                }
-            },
-        );
-        w::row_gap(ui);
+                },
+            );
+            w::row_gap(ui);
+        }
 
         let title = "Motion Sync";
         if let Some(v) = toggle_row(
@@ -1795,7 +1907,8 @@ fn sensor_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mu
                 if need_gap { w::row_gap(ui); }
                 let title = tr("Scroll debounce", "Chống dội con lăn");
                 w::setting_row(ui, title, None, |ui| {
-                    if let Some(v) = committed_slider(ui, s, "roll_d", st.rolling_delay as i32, 0..=20, " ms") {
+                    let (lo, hi) = st.rolling_delay_range;
+                    if let Some(v) = committed_slider(ui, s, "roll_d", st.rolling_delay as i32, lo as i32..=hi as i32, " ms") {
                         fb.report(d.set_rolling_delay(v as u8), || format!("{title}: {v} ms"));
                     }
                 });
@@ -2205,7 +2318,10 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
     }
     let st = d.state.clone();
     let mut pair_cmd: Option<u8> = None; // 1=start, 2=status, 3=cancel
-    let closed = w::dialog(ctx, "mouse_device", tr("About this mouse", "Thông tin chuột"), 460.0, |ui, part| {
+    let mut pick_picture = false;
+    let mut drop_picture = false;
+    let picture = s.pictures.get(ctx, &st);
+    let closed = w::dialog(ctx, "mouse_device", tr("About this mouse", "Thông tin chuột"), 600.0, |ui, part| {
         if part == w::DialogPart::Footer {
             return;
         }
@@ -2249,7 +2365,42 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
             tr("Device ID", "Mã thiết bị"),
             format!("{:04X}:{:04X} (CID {}, MID {})", st.vid, st.pid, st.cid, st.mid),
         ));
-        w::info_grid(ui, "mouse_info", &rows);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                let size = vec2(148.0, 224.0);
+                ui.set_width(size.x);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                picture::paint(ui.painter(), rect.shrink2(vec2(4.0, 6.0)), st.look, picture.as_ref().map(|p| &p.1), 1.0);
+                ui.vertical_centered(|ui| {
+                    if s.pictures.custom_dir.is_some() {
+                        pick_picture = ui
+                            .button(tr("Change picture…", "Đổi ảnh…"))
+                            .on_hover_text(tr(
+                                "Use your own picture of this mouse (PNG, JPEG, WebP…). It is only shown in GearLite.",
+                                "Dùng ảnh của riêng bạn cho chuột này (PNG, JPEG, WebP…). Ảnh chỉ hiện trong GearLite.",
+                            ))
+                            .clicked();
+                    }
+                    match &picture {
+                        Some((picture::Source::Custom, _)) => {
+                            drop_picture = ui.button(tr("Remove picture", "Bỏ ảnh này")).clicked();
+                        }
+                        Some((picture::Source::Vhub, _)) => {
+                            ui.label(w::small_muted(tr("Photo: VGN VHUB", "Ảnh: VGN VHUB"))).on_hover_text(tr(
+                                "Read from the VGN VHUB installed on this PC.",
+                                "Lấy từ phần mềm VGN VHUB đã cài trên máy này.",
+                            ));
+                        }
+                        None => {}
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                w::info_grid(ui, "mouse_info", &rows);
+            });
+        });
 
         if !st.is_wired || st.is_dongle {
             ui.add_space(12.0);
@@ -2287,6 +2438,24 @@ fn device_dialog(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSta
             s.confirm = Some(Confirm::FactoryReset);
         }
     });
+    if pick_picture {
+        let file = rfd::FileDialog::new()
+            .set_title(tr("Picture of your mouse", "Ảnh chuột của bạn"))
+            .add_filter(tr("Pictures", "Ảnh"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+            .pick_file();
+        if let Some(file) = file {
+            match s.pictures.set_custom(&st, &file) {
+                Ok(()) => fb.ok(tr("Picture changed.", "Đã đổi ảnh chuột.")),
+                Err(e) => fb.error(tr("This picture can't be used.", "Không dùng được ảnh này."), Some(e)),
+            }
+        }
+    }
+    if drop_picture {
+        match s.pictures.clear_custom(&st) {
+            Ok(()) => fb.ok(tr("Back to the standard picture.", "Đã quay về ảnh mặc định.")),
+            Err(e) => fb.error(tr("The picture couldn't be removed.", "Không bỏ được ảnh."), Some(e)),
+        }
+    }
     match pair_cmd {
         Some(1) => {
             fb.report(d.start_pairing(), || {
@@ -2356,7 +2525,7 @@ fn handle_confirm(ctx: &egui::Context, d: &mut VgnMouseDriver, s: &mut MouseUiSt
                 s.show_device = false;
                 fb.report(r, || tr("The mouse is back to factory settings.", "Chuột đã về cài đặt gốc.").into());
             }
-            Some(Confirm::DropLeftClick { button, choice }) => do_apply(d, s, fb, button, choice),
+            Some(Confirm::DropLeftClick { button, choice }) => do_apply(d, fb, button, choice),
             None => {}
         },
     }

@@ -784,6 +784,9 @@ impl BitMouseDriver {
     pub fn set_button(&mut self, ui_index: usize, func: MouseButtonFn, st: &mut MouseState) -> Result<(), String> {
         if ui_index >= 6 { return Err("Invalid button index".into()); }
         let bm_idx = [0u8, 1, 2, 4, 3, 5][ui_index];
+        if !st.supports_button(func) {
+            return Err("This mouse has no such button function".into());
+        }
         let b = encode_bm_button(func);
         self.send_raw(Cmd::SetButtonKey, 8, 5, &[bm_idx, b[0], b[1], b[2], b[3]], false)?;
         st.buttons[ui_index] = func;
@@ -821,6 +824,7 @@ impl BitMouseDriver {
             self.send_raw(Cmd::SetButtonKey, 8, 5, &[bm_idx, 3, mods, key0, key1], false)?;
         }
         st.buttons[ui_index] = MouseButtonFn::Shortcut;
+        st.shortcuts[ui_index] = keys.to_vec();
         Ok(())
     }
 

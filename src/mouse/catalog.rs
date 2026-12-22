@@ -4,6 +4,7 @@
 //! and wireless receivers (Compx, BitMouse NearLink, Holtek, HeChi, Waizowl) with zero
 //! external files or runtime allocations.
 
+use super::vgn;
 use crate::win_hid::HidDeviceInfo;
 
 pub const VID_COMPX: u16 = 0x3554;
@@ -66,6 +67,10 @@ pub mod feat {
     pub const NO_ZERO_DEBOUNCE: u32 = 1 << 19;
     pub const HALL_SWITCH_1: u32 = 1 << 20;
     pub const HALL_SWITCH_2: u32 = 1 << 21;
+    /// VGN: a button can hold a fixed DPI while pressed (key class 10, value = DPI).
+    pub const DPI_LOCK: u32 = 1 << 22;
+    /// VGN: scroll wheel debounce at EEPROM 227, 10..=100.
+    pub const WHEEL_DEBOUNCE: u32 = 1 << 23;
 
     pub const DEFAULT_ON: u32 = ATHLETICS_MAX
         | XY_DPI
@@ -93,6 +98,12 @@ pub enum SensorType {
     Paw3311,
     Core26k,
     Paw3320,
+    /// VGN mice VHUB calls "3950": 50..=42000 in steps of 50, never doubled.
+    VgnPaw3950,
+    /// VGN mice VHUB caps at 36000: steps of 50 up to 26000, then 100 (doubled).
+    Vgn36k,
+    /// VGN "GT" / "Turbo+" mice: 1 DPI steps up to 50000 in the extended EEPROM block.
+    VgnPaw3955,
 }
 
 impl SensorType {
@@ -109,6 +120,9 @@ impl SensorType {
             Self::Paw3311 => "PAW3311",
             Self::Core26k => "CORE 26K",
             Self::Paw3320 => "PAW3320",
+            Self::VgnPaw3950 => "PAW3950 (VGN 42K)",
+            Self::Vgn36k => "VGN 36K",
+            Self::VgnPaw3955 => "PAW3955 (VGN 50K)",
         }
     }
 
@@ -121,7 +135,20 @@ impl SensorType {
             Self::Paw3395Se | Self::Paw3315 => 18_000,
             Self::Paw3311 => 12_000,
             Self::Paw3320 => 10_000,
+            Self::VgnPaw3950 => 42_000,
+            Self::Vgn36k => 36_000,
+            Self::VgnPaw3955 => 50_000,
         }
+    }
+
+    /// DPI levels live in the 6-byte extended EEPROM block instead of the classic 4-byte one.
+    pub fn uses_extended_dpi(self) -> bool {
+        matches!(self, Self::Paw3955Master | Self::VgnPaw3955)
+    }
+
+    /// Whether the lift-off distance can be changed at all.
+    pub fn has_lod(self) -> bool {
+        !matches!(self, Self::Paw3311)
     }
 
     /// Snap a user DPI value to the hardware step supported by this sensor.
@@ -153,12 +180,19 @@ impl SensorType {
             }
             Self::Core26k => ((clamped + 25) / 50) * 50,
             Self::Paw3320 => ((clamped + 100) / 200) * 200,
+            Self::VgnPaw3950 => ((clamped + 25) / 50) * 50,
+            Self::Vgn36k => {
+                let s = ((clamped + 25) / 50) * 50;
+                if s > 26_000 { ((s + 50) / 100) * 100 } else { s }
+            }
+            // 42001 does not exist: doubling starts right above 42000.
+            Self::VgnPaw3955 => if clamped > 42_000 { clamped & !1 } else { clamped },
         }
     }
 
     pub fn dpi_ui_step(self) -> f64 {
         match self {
-            Self::Paw3955Master => 10.0,
+            Self::Paw3955Master | Self::VgnPaw3955 => 10.0,
             Self::Paw3950Ultra => 10.0,
             Self::Paw3320 => 200.0,
             _ => 50.0,
@@ -167,14 +201,16 @@ impl SensorType {
 
     /// True if this sensor uses ATK's 11-level Ultimate LOD (0.7–1.7 mm in 0.1 mm steps, raw 1..=11).
     pub fn is_ultimate_lod(self) -> bool {
-        matches!(self, Self::Paw3950Ultra | Self::Paw3955Master)
+        matches!(self, Self::Paw3950Ultra | Self::Paw3955Master | Self::VgnPaw3955)
     }
 
     /// Discrete LOD options for standard (non-Ultimate) sensors.
     pub fn lod_options(self) -> &'static [(u8, &'static str)] {
         match self {
-            Self::Paw3950 | Self::Paw3950Dm => &[(3, "0.7 mm"), (1, "1.0 mm"), (2, "2.0 mm")],
-            Self::Paw3950Ultra | Self::Paw3955Master => &[
+            Self::Paw3950 | Self::Paw3950Dm | Self::VgnPaw3950 => {
+                &[(3, "0.7 mm"), (1, "1.0 mm"), (2, "2.0 mm")]
+            }
+            Self::Paw3950Ultra | Self::Paw3955Master | Self::VgnPaw3955 => &[
                 (1, "0.7 mm"), (2, "0.8 mm"), (3, "0.9 mm"), (4, "1.0 mm"),
                 (5, "1.1 mm"), (6, "1.2 mm"), (7, "1.3 mm"), (8, "1.4 mm"),
                 (9, "1.5 mm"), (10, "1.6 mm"), (11, "1.7 mm"),
@@ -193,6 +229,9 @@ impl SensorType {
                 | Self::Paw3950Dm
                 | Self::Paw3950Ultra
                 | Self::Paw3955Master
+                | Self::VgnPaw3950
+                | Self::Vgn36k
+                | Self::VgnPaw3955
         )
     }
 
@@ -210,7 +249,12 @@ impl SensorType {
                 if (ex & 0x10) != 0 { y *= 2; }
                 (x, y)
             }
-            Self::Paw3950 | Self::Paw3950Dm | Self::Paw3395Ultra | Self::Paw3395 => {
+            Self::Paw3950
+            | Self::Paw3950Dm
+            | Self::Paw3395Ultra
+            | Self::Paw3395
+            | Self::VgnPaw3950
+            | Self::Vgn36k => {
                 let mut x = (x_raw + 1) * 50;
                 let mut y = (y_raw + 1) * 50;
                 if (ex & 0x01) != 0 { x *= 2; }
@@ -236,7 +280,7 @@ impl SensorType {
                 ((39 * x_lo as u32 + 100) / 200) * 200,
                 ((38 * y_lo as u32 + 100) / 200) * 200,
             ),
-            Self::Paw3955Master => (x_raw, y_raw),
+            Self::Paw3955Master | Self::VgnPaw3955 => (x_raw, y_raw),
         }
     }
 
@@ -263,9 +307,27 @@ impl SensorType {
                     | (yf << 4);
                 ((xv & 0xFF) as u8, (yv & 0xFF) as u8, ex)
             }
-            Self::Paw3950 | Self::Paw3950Dm | Self::Paw3395Ultra | Self::Paw3395 => {
-                let (xv, xf) = if x <= 30_000 { ((x / 50).saturating_sub(1), 0u8) } else { ((x / 100).saturating_sub(1), 1u8) };
-                let (yv, yf) = if y <= 30_000 { ((y / 50).saturating_sub(1), 0u8) } else { ((y / 100).saturating_sub(1), 1u8) };
+            Self::Paw3950
+            | Self::Paw3950Dm
+            | Self::Paw3395Ultra
+            | Self::Paw3395
+            | Self::VgnPaw3950
+            | Self::Vgn36k => {
+                // Highest DPI stored in steps of 50; above it the value is halved and flagged.
+                let single_max = match self {
+                    Self::VgnPaw3950 => 42_000,
+                    Self::Vgn36k => 26_000,
+                    _ => 30_000,
+                };
+                let enc_one = |v: u32| -> (u32, u8) {
+                    if v <= single_max {
+                        ((v / 50).saturating_sub(1), 0)
+                    } else {
+                        ((v / 100).saturating_sub(1), 1)
+                    }
+                };
+                let (xv, xf) = enc_one(x);
+                let (yv, yf) = enc_one(y);
                 let ex = (((yv >> 8) & 0x03) as u8) << 6
                     | (((xv >> 8) & 0x03) as u8) << 2
                     | xf
@@ -291,7 +353,7 @@ impl SensorType {
                 (xh, yh, ex)
             }
             Self::Paw3320 => (((x + 19) / 39) as u8, ((y + 19) / 38) as u8, 0),
-            Self::Paw3955Master => ((x & 0xFF) as u8, (y & 0xFF) as u8, 0),
+            Self::Paw3955Master | Self::VgnPaw3955 => ((x & 0xFF) as u8, (y & 0xFF) as u8, 0),
         }
     }
 }
@@ -505,7 +567,7 @@ const COMPX_MODELS: &[(u8, u8, &str, SensorType, u32)] = &[
     (2, 11, "VXE R1", SensorType::Paw3395, 0x000003FF),
     (2, 12, "VXE R1", SensorType::Paw3395, 0x000003FF),
     (2, 19, "ATK Dragonfly F1S", SensorType::Paw3395, 0x000003FF),
-    (2, 20, "ATK Dragonfly Dragonfly F1S", SensorType::Paw3395, 0x000003FF),
+    (2, 20, "ATK Dragonfly F1S", SensorType::Paw3395, 0x000003FF),
     (2, 27, "VXE R1 PRO MAX", SensorType::Paw3395, 0x000003FF),
     (2, 28, "VXE R1 PRO MAX", SensorType::Paw3395, 0x000003FF),
     (2, 29, "VXE R1SE", SensorType::Paw3395Se, 0x000003FF),
@@ -570,7 +632,7 @@ const COMPX_MODELS: &[(u8, u8, &str, SensorType, u32)] = &[
     (2, 108, "ATK Y9 PRO MAX", SensorType::Paw3950, 0x000003FB),
     (2, 109, "ATK U2", SensorType::Paw3395Se, 0x000003FF),
     (2, 110, "DRAGONFLY F1 V2 PRO MAX", SensorType::Paw3395Ultra, 0x000003FF),
-    (2, 114, "VXE R1 UlTRA", SensorType::Paw3395, 0x000003FF),
+    (2, 114, "VXE R1 Ultra", SensorType::Paw3395, 0x000003FF),
     (2, 115, "ATK A9 NB ULTRA", SensorType::Paw3950Ultra, 0x000003FB),
     (2, 116, "VXE R1SE+", SensorType::Paw3395Se, 0x000003FF),
     (2, 117, "VXE R1 S NK", SensorType::Paw3311, 0x0000037F),
@@ -695,9 +757,35 @@ const WAIZOWL_MODELS: &[(u8, u8, &str, SensorType, u32)] = &[
 ];
 
 const USB_DEVICES: &[UsbDeviceEntry] = &[
-    // VGN Dragonfly F2 Master+ (not in ATK HUB V3, preserved from GearLite)
-    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB57, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F2 Master+", sensor: SensorType::Paw3950, features: feat::DEFAULT_ON },
-    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB56, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN Dragonfly F2 Master+ (2.4GHz)", sensor: SensorType::Paw3950, features: feat::DEFAULT_ON },
+    // VGN mice from VHUB 4.0.6. The exact model and sensor follow from CID/MID, see `vgn`.
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB57, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F2 Master", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB56, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xF511, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F1 SE", sensor: SensorType::Paw3311, features: vgn::FEATURES_3311 },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB51, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F1 SE", sensor: SensorType::Paw3311, features: vgn::FEATURES_3311 },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB50, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3311, features: vgn::FEATURES_3311 },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB3D, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly Y2 Ultra", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB3E, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB49, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB4A, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN UFO Pro receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB4B, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN UFO Ultra receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB53, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly Y2 Master", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB52, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB55, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly Y2 Pro Max", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB54, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB59, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly 3 Master", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_COMPX, pid: 0xFB58, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1005, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly 3 Master", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1A05, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3395, features: feat::DEFAULT_ON },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x101D, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly 3 MasterGT", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1A1A, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1034, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly Y2 V2 MasterGT", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1A2F, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1032, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F2 MasterGT", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x102D, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1036, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F2 Turbo+", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1A31, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::VgnPaw3955, features: vgn::FEATURES_3955 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1038, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "VGN Dragonfly F1 V2 SE+", sensor: SensorType::Paw3311, features: vgn::FEATURES_3311 },
+    UsbDeviceEntry { vid: VID_VGN_NEW, pid: 0x1A32, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: true, name: "VGN USB receiver", sensor: SensorType::Paw3311, features: vgn::FEATURES_3311 },
     UsbDeviceEntry { vid: 0x3554, pid: 0xF2FE, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "", sensor: SensorType::Paw3395, features: 0x000003FF },
     UsbDeviceEntry { vid: 0x3554, pid: 0xF2FF, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "", sensor: SensorType::Paw3395, features: 0x000003FF },
     UsbDeviceEntry { vid: 0x3554, pid: 0xF400, usage_page: 0xFF02, protocol: MouseProtocol::Compx, is_dongle: false, name: "", sensor: SensorType::Paw3395, features: 0x000003FF },
@@ -817,7 +905,7 @@ const USB_DEVICES: &[UsbDeviceEntry] = &[
     UsbDeviceEntry { vid: 0x373B, pid: 0x11CD, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: true, name: "Wireless mouse -8K TypeC dongle", sensor: SensorType::Paw3395, features: 0x000203FF },
     UsbDeviceEntry { vid: 0x373B, pid: 0x11CE, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: true, name: "Wireless mouse-8K NANO dongle", sensor: SensorType::Paw3395, features: 0x000003FF },
     UsbDeviceEntry { vid: 0x373B, pid: 0x11CF, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: false, name: "ATK Y9 Ultimate", sensor: SensorType::Paw3950Ultra, features: 0x000003FB },
-    UsbDeviceEntry { vid: 0x373B, pid: 0x11D2, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: false, name: "VXE R1 UlTRA", sensor: SensorType::Paw3395, features: 0x000003FF },
+    UsbDeviceEntry { vid: 0x373B, pid: 0x11D2, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: false, name: "VXE R1 Ultra", sensor: SensorType::Paw3395, features: 0x000003FF },
     UsbDeviceEntry { vid: 0x373B, pid: 0x11D8, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: true, name: "Wireless mouse 8k dongle-H", sensor: SensorType::Paw3395, features: 0x000203FF },
     UsbDeviceEntry { vid: 0x373B, pid: 0x11D9, usage_page: 0xFF04, protocol: MouseProtocol::Compx, is_dongle: true, name: "Wireless mouse 8k dongle-L", sensor: SensorType::Paw3395, features: 0x000203FF },
     UsbDeviceEntry { vid: 0x373B, pid: 0x11DB, usage_page: 0xFF05, protocol: MouseProtocol::BitMouse, is_dongle: false, name: "ATK A9 Pro Max 2.0 NK", sensor: SensorType::Paw3395Ultra, features: 0x0008037B },
