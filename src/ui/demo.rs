@@ -273,6 +273,9 @@ mod tour {
                 for (level, v) in [800, 850, 1000, 26_000].into_iter().enumerate() {
                     (st.dpis[level].x, st.dpis[level].y) = (v, v);
                 }
+                // Pure blue is hard to see on a dark page, and not one of the colours offered.
+                st.dpis[1].color = [0, 0, 255];
+                st.dpis[0].color = [255, 0, 60];
                 st.current_dpi_stage = 0;
             }),
             ("27_small_buttons", |a| a.mouse_ui.tab = MouseTab::Buttons),

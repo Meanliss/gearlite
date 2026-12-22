@@ -13,7 +13,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024%20edition-B7410E?logo=rust&logoColor=white">
   <img alt="GUI" src="https://img.shields.io/badge/GUI-egui%200.31-4C91FF">
-  <img alt="Size" src="https://img.shields.io/badge/exe-3.8%20MB-3FB950">
+  <img alt="Size" src="https://img.shields.io/badge/exe-3.9%20MB-3FB950">
   <img alt="Languages" src="https://img.shields.io/badge/UI-EN%20%7C%20VI-8957E5">
 </p>
 
@@ -30,7 +30,7 @@
 
 Vendor apps for gaming gear are often hundreds of megabytes, always running, and hard to read. GearLite does the same everyday jobs in a single small program:
 
-- **Light.** One 3.8 MB `.exe`, no installer required. Closing the window ends the GUI process completely; an optional tray icon keeps showing the mouse battery using about **2 MB** of memory.
+- **Light.** One 3.9 MB `.exe`, no installer required. Closing the window ends the GUI process completely; an optional tray icon keeps showing the mouse battery using about **2 MB** of memory.
 - **Easy to understand.** Every setting has a plain name with a one-line explanation right under it, and the control beside it. Changes are confirmed in a status bar at the bottom.
 - **Safe.** Nothing is pre-selected for remapping, keymap changes can be undone, and anything destructive (factory reset, removing your only left click, clearing EEPROM) asks first.
 - **Accurate battery.** The battery percentage is computed exactly like VGN VHUB does it (voltage curve + smoothing), so the number matches the official app and doesn't jump around.
@@ -111,7 +111,7 @@ A pure Win32 tray icon (no OpenGL, ~2 MB private memory) that shows the mouse ba
 
 ### Download (prebuilt)
 
-Grab `GearLite.exe` from the [latest GitHub Release](https://github.com/Meanliss/gearlite/releases/latest) — it is a single standalone executable (3.8 MB, no installer needed). Double-click to run, or try it without hardware via `GearLite.exe --demo`.
+Grab `GearLite.exe` from the [latest GitHub Release](https://github.com/Meanliss/gearlite/releases/latest) — it is a single standalone executable (3.9 MB, no installer needed). Double-click to run, or try it without hardware via `GearLite.exe --demo`.
 
 ### Build from source
 
@@ -284,7 +284,7 @@ All user-facing text is written next to its translation as `tr("English", "Tiế
 
 ## Tiếng Việt
 
-GearLite là **dự án cá nhân** nhỏ gọn (một file 3,7 MB) mình tự viết để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect) dùng hằng ngày — chia sẻ lại cho ai thấy hữu ích. Tải sẵn file `.exe` tại mục [Releases](https://github.com/Meanliss/gearlite/releases/latest). Giao diện có tiếng Việt đầy đủ — đổi trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
+GearLite là **dự án cá nhân** nhỏ gọn (một file 3,9 MB) mình tự viết để chỉnh chuột VGN, bàn phím QMK/VIA và bàn phím phím từ (Hall Effect) dùng hằng ngày — chia sẻ lại cho ai thấy hữu ích. Tải sẵn file `.exe` tại mục [Releases](https://github.com/Meanliss/gearlite/releases/latest). Giao diện có tiếng Việt đầy đủ — đổi trong *Cài đặt*. Muốn xem thử mà không cần thiết bị, chạy `GearLite.exe --demo`.
 
 ## Disclaimer
 

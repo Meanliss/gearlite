@@ -1,6 +1,6 @@
 [package]
 name = "gearlite"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Ultra-lightweight Rust manager for VGN mice, QMK/VIA keyboards, and Hall Effect (HE) keyboards"
 

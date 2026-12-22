@@ -565,8 +565,10 @@ fn dpi_tab(ui: &mut Ui, d: &mut VgnMouseDriver, s: &mut MouseUiState, fb: &mut F
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for c in DPI_COLORS {
-                            let sel = c == st.dpis[active].color;
+                        // A colour from the factory or another app is offered along with ours.
+                        let now = st.dpis[active].color;
+                        for c in Some(now).filter(|c| !DPI_COLORS.contains(c)).into_iter().chain(DPI_COLORS) {
+                            let sel = c == now;
                             if w::swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), sel).clicked() && !sel {
                                 fb.report(d.set_dpi_color(active, c), || {
                                     tr("Changed the light color of level {n}.", "Đã đổi màu đèn của mức {n}.")

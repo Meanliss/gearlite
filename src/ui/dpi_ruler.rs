@@ -4,7 +4,7 @@
 //! 800 → 1600. Each level is a tag in the colour of its light. Drag a tag to change the
 //! level, click it to use the level now, click a number on the scale to jump there.
 
-use egui::{Color32, CornerRadius, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{CornerRadius, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::i18n::tr;
 use super::stage;
@@ -12,7 +12,7 @@ use super::widgets::{self as w, pal};
 use crate::mouse::MouseState;
 
 const LOW: f32 = 100.0;
-const TAG: egui::Vec2 = egui::Vec2::new(56.0, 26.0);
+const TAG: egui::Vec2 = egui::Vec2::new(52.0, 26.0);
 const ROW_H: f32 = 32.0;
 const SCALE_H: f32 = 40.0;
 
@@ -113,10 +113,7 @@ pub fn show(ui: &mut Ui, st: &MouseState, values: &[u32], active: usize, max: u3
             .on_hover_text(tr("Set the level in use to {v} DPI", "Đặt mức đang dùng thành {v} DPI").replace("{v}", &v.to_string()));
     }
 
-    let own_light = |i: usize| {
-        let [r, g, b] = st.dpis[i].color;
-        if r.max(g).max(b) < 48 { pal::TEXT } else { Color32::from_rgb(r, g, b) }
-    };
+    let own_light = |i: usize| stage::level_mark(st, i);
     let tag_at = |i: usize| Rect::from_center_size(at(xs[i], axis - 14.0 - TAG.y * 0.5 - rows[i] as f32 * ROW_H), TAG);
     // The one in use last, so it is on top. Stems first: none may cross the number of a tag.
     let order: Vec<usize> = (0..values.len()).filter(|&i| i != active).chain([active]).collect();

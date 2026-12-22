@@ -18,15 +18,25 @@ use crate::mouse::{MouseState, VgnMouseDriver, vgn};
 
 const PAD: f32 = 20.0;
 
-/// The light of the level in use. Levels set to "no colour" light the stage white.
-pub fn light(st: &MouseState) -> Color32 {
-    let [r, g, b] = st.dpis[active_level(st)].color;
+/// The light of one level. Levels set to "no colour" light the stage white.
+fn level_light(st: &MouseState, i: usize) -> Color32 {
+    let [r, g, b] = st.dpis[i].color;
     if r.max(g).max(b) < 48 { pal::TEXT } else { Color32::from_rgb(r, g, b) }
+}
+
+/// The same for thin lines and small marks: pure blue is too dark to see on graphite, so
+/// dark colours are mixed with white.
+pub fn level_mark(st: &MouseState, i: usize) -> Color32 {
+    let c = level_light(st, i);
+    let luma = (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0;
+    let k = (0.36 - luma).max(0.0) * 1.2;
+    let mix = |v: u8| (v as f32 + (255.0 - v as f32) * k).round() as u8;
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
 }
 
 /// The same light, fading from one colour to the next when the level changes.
 pub fn light_now(ctx: &Context, st: &MouseState) -> Color32 {
-    let c = light(st);
+    let c = level_light(st, active_level(st));
     let secs = w::motion(ctx, 0.35);
     let channel = |k: &str, v: u8| ctx.animate_value_with_time(Id::new(("stage_light", k)), v as f32, secs).round() as u8;
     Color32::from_rgb(channel("r", c.r()), channel("g", c.g()), channel("b", c.b()))
@@ -208,8 +218,7 @@ fn readout(ui: &mut Ui, r: Rect, d: &mut VgnMouseDriver, st: &MouseState, s: &Mo
     for i in 0..count {
         let bar = Rect::from_min_size(pos2(r.left() + i as f32 * (bar_w + gap), baseline + 16.0), vec2(bar_w, 5.0));
         let resp = ui.interact(bar.expand2(vec2(gap * 0.5, 9.0)), Id::new(("stage_level", i)), Sense::click());
-        let [cr, cg, cb] = st.dpis[i].color;
-        let own = if cr.max(cg).max(cb) < 48 { pal::TEXT } else { Color32::from_rgb(cr, cg, cb) };
+        let own = level_mark(st, i);
         let p = ui.painter();
         if i == active {
             glow(p, bar.center(), vec2(bar_w * 0.75, 16.0), color, 0.30);
